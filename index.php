@@ -782,6 +782,7 @@ if ($action === 'delete' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
         }
         return ['deleted' => $moved, 'remaining' => count($state['files'])];
     });
+    $res['storage'] = get_storage_info();
     json_out($res);
 }
 
@@ -961,7 +962,11 @@ header('Content-Type: text/html; charset=utf-8');
 <dialog id="viewer" aria-label="Photo preview">
   <div class="vbody">
     <div class="vtop">
-      <span class="vcount" id="vcount" aria-live="polite"></span>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="vcount" id="vcount" aria-live="polite"></span>
+        <button id="vgprev" style="padding:4px 10px;font-size:12px;background:#222;color:#eee;border-color:#555" title="Previous group ([ or ↑)">← Prev group</button>
+        <button id="vgnext" style="padding:4px 10px;font-size:12px;background:#222;color:#eee;border-color:#555" title="Next group (] or ↓)">Next group →</button>
+      </div>
       <button id="vclose" aria-label="Close preview">Close ✕</button>
     </div>
     <div class="vimgwrap" id="vimgwrap">
@@ -985,7 +990,7 @@ header('Content-Type: text/html; charset=utf-8');
       <button id="vdel" class="danger">Delete now (X)</button>
       <a id="vdl" href="#" download>Download this photo</a>
     </div>
-    <p class="note" style="color:#999;margin:10px 0 0">← → move within group · K set keeper · Space toggle keep/delete · C side-by-side compare · X delete now · Z zoom · Esc close</p>
+    <p class="note" style="color:#999;margin:10px 0 0">← → photo · ↑ ↓ or [ ] switch group · K set keeper · Space toggle keep/delete · C compare · X delete now · Z zoom · Esc close</p>
   </div>
 </dialog>
 
@@ -1009,7 +1014,7 @@ header('Content-Type: text/html; charset=utf-8');
 <script>
 const $ = s => document.querySelector(s);
 let queue = [], uploading = false;
-let lastData = null, lastStable = [];
+let lastData = null, lastStable = [], lastSingles = [];
 let groupOrder = []; // anchor ids in first-seen order; groups keep their
 // number and top-to-bottom order until algo/threshold/burst/Regroup resets it.
 // Remembered in localStorage so the numbering also survives a page reload.
@@ -1136,9 +1141,11 @@ async function processAll(onUpdate){
     }
     retries = 0;
     const done = j.total - j.remaining;
-    const msg = 'Hashing & scoring sharpness… ' + done + ' / ' + j.total + ' done';
-    $('#status').textContent = msg;
-    if(onUpdate) onUpdate(done, j.total, msg);
+    if(j.total > 0 && (j.processed > 0 || j.remaining > 0)){
+      const msg = 'Hashing & scoring sharpness… ' + done + ' / ' + j.total + ' done';
+      $('#status').textContent = msg;
+      if(onUpdate) onUpdate(done, j.total, msg);
+    }
     if(!j.remaining || !j.processed) break;
   }
 }
@@ -1348,6 +1355,9 @@ $('#trash-close').addEventListener('click', () => $('#trashdlg').close());
 
 async function deleteFiles(ids){
   if(!ids.length) return false;
+  // Preserve current checkbox states before updating in-place (no server regroup!).
+  const checkedMap = {};
+  document.querySelectorAll('#results .pick').forEach(c => { checkedMap[c.dataset.id] = c.checked; });
   // Soft delete: no popup — the cards fade out, then the files move to trash.
   const cards = ids.map(id => {
     const im = document.querySelector('.card img.pv[data-id="' + id + '"]');
@@ -1357,8 +1367,25 @@ async function deleteFiles(ids){
   await new Promise(r => setTimeout(r, 300));
   const r = await fetch('?action=delete', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({files: ids})});
   const j = await r.json();
-  await refreshGroups();
-  showUndoStatus('Moved ' + ids.length + ' image' + (ids.length === 1 ? '' : 's') + ' to trash — recoverable for 7 days.', j.deleted || ids);
+  const removed = new Set(j.deleted || ids);
+  if(lastData && lastData.files){
+    removed.forEach(id => { delete lastData.files[id]; delete checkedMap[id]; });
+    // Freeze group structure: strip deleted IDs in place instead of re-clustering!
+    // Bridge-photo deletions will never break or vanish a group you are reviewing.
+    lastStable = lastStable.map(g => {
+      const members = g.members.filter(m => !removed.has(m));
+      if(!members.length) return null;
+      const keeper = members.includes(g.keeper) ? g.keeper : members[0];
+      const sharpest = members.includes(g.sharpest) ? g.sharpest : members[0];
+      return {keeper, sharpest, members};
+    }).filter(Boolean);
+    lastSingles = lastSingles.filter(id => !removed.has(id));
+    lastData.groups = lastStable;
+    lastData.singles = lastSingles.length;
+    if(j.storage) renderStorage(j.storage);
+    render(lastData, true, checkedMap);
+  }
+  showUndoStatus('Moved ' + removed.size + ' image' + (removed.size === 1 ? '' : 's') + ' to trash — recoverable for 7 days.', [...removed]);
   return true;
 }
 function hammingHexJs(a, b){
@@ -1405,7 +1432,7 @@ function matchInfoJs(f, keeper, algo){
   }
   return {cls:'match', text: pct + '% match' + dtTxt};
 }
-function cardHtml(f, id, isKeeper, isSharpest, withCheckbox, keeperFile, algo){
+function cardHtml(f, id, isKeeper, isSharpest, withCheckbox, keeperFile, algo, isChecked){
   // The image is NOT inside the checkbox label: clicking it opens the
   // preview instead of toggling the checkbox.
   let badges = '';
@@ -1416,37 +1443,56 @@ function cardHtml(f, id, isKeeper, isSharpest, withCheckbox, keeperFile, algo){
     if(m) badges += '<span class="badge ' + m.cls + '">' + esc(m.text) + '</span>';
   }
   const takenStr = fmtTaken(f.taken);
+  const checkedAttr = isChecked ? ' checked' : '';
   return '<div class="card' + (isKeeper ? ' keeper' : '') + '">'
     + '<img class="pv" data-id="' + esc(id) + '" src="thumbs/' + esc(id) + '.jpg" alt="' + esc(f.orig) + '">'
-    + (withCheckbox ? '<label class="pickline"><input type="checkbox" class="pick" data-id="' + esc(id) + '"' + (isKeeper ? '' : ' checked') + '> Delete</label>' : '')
+    + (withCheckbox ? '<label class="pickline"><input type="checkbox" class="pick" data-id="' + esc(id) + '"' + checkedAttr + '> Delete</label>' : '')
     + '<div class="meta">' + esc(f.orig) + '<br>' + f.w + '×' + f.h + ' · ' + fmt(f.size)
     + (takenStr ? '<br><span style="color:#777">🕒 ' + esc(takenStr) + '</span>' : '')
     + (badges ? '<br>' + badges : '') + '</div>'
     + '<div class="row" style="margin:8px 0 0"><button class="del-one" data-id="' + esc(id) + '">Delete</button></div></div>';
 }
-function render(j){
+function render(j, keepFrozen, checkedMap){
   const box = $('#results');
-  if(!Object.keys(j.files).length){ box.innerHTML = '<p class="note">No images yet.</p>'; lastStable = []; updateBulkDeleteBtn(); return; }
-  const inGroup = {};
-  j.groups.forEach(g => g.members.forEach(m => inGroup[m] = true));
-  const singles = Object.keys(j.files).filter(id => !inGroup[id]);
-  lastStable = stableGroups(j.groups);
+  if(!Object.keys(j.files).length){ box.innerHTML = ''; lastStable = []; lastSingles = []; updateBulkDeleteBtn(); return; }
+  if(!keepFrozen){
+    const inGroup = {};
+    j.groups.forEach(g => g.members.forEach(m => inGroup[m] = true));
+    lastSingles = Object.keys(j.files).filter(id => !inGroup[id]);
+    lastStable = stableGroups(j.groups);
+  }
   let html = '';
-  if(!j.groups.length){
-    html += '<p>No near-duplicates found at this threshold. ' + j.singles + ' singles. Try Loose, or upload more.</p>';
+  if(!lastStable.length){
+    html += '<p>No near-duplicates found at this threshold. ' + lastSingles.length + ' singles. Try Loose, or upload more.</p>';
   } else {
     html += lastStable.map((g, gi) => {
       const keeperFile = j.files[g.keeper];
-      const cards = g.members.map(id => cardHtml(j.files[id], id, id === g.keeper, id === g.sharpest, true, keeperFile, j.algo)).join('');
-      return '<div class="group" data-gi="' + gi + '"><h3>Group ' + (gi+1) + ' — ' + g.members.length + ' images</h3>'
+      const doneOne = g.members.length === 1;
+      const cards = g.members.map(id => {
+        const isK = id === g.keeper;
+        const chk = (checkedMap && id in checkedMap) ? checkedMap[id] : (!isK);
+        return cardHtml(j.files[id], id, isK, !doneOne && id === g.sharpest, !doneOne, keeperFile, j.algo, chk);
+      }).join('');
+      const heading = doneOne
+        ? 'Group ' + (gi+1) + ' — ✓ Done (1 keeper left)'
+        : 'Group ' + (gi+1) + ' — ' + g.members.length + ' images';
+      return '<div class="group" data-gi="' + gi + '"><h3>' + heading + '</h3>'
         + '<div class="grid">' + cards + '</div>'
-        + '<div class="row"><button class="del-group">Delete checked in this group</button>'
-        + '<span class="note">Checked = delete. Keeper is unchecked by default. Or Delete on any single photo.</span></div></div>';
+        + (doneOne
+          ? '<div class="row"><span class="note">All duplicates removed from this group. Click <strong>Regroup</strong> anytime to tidy up finished groups.</span></div>'
+          : '<div class="row"><button class="del-group">Delete checked in this group</button>'
+            + '<span class="note">Checked = delete. Keeper is unchecked by default. Or Delete on any single photo.</span></div>')
+        + '</div>';
     }).join('');
   }
-  if(singles.length){
-    html += '<div class="group"><h3>Singles — ' + singles.length + ' image' + (singles.length === 1 ? '' : 's') + ' with no near-duplicate</h3>'
-      + '<div class="grid">' + singles.map(id => cardHtml(j.files[id], id, false, false, false, null, j.algo)).join('') + '</div></div>';
+  if(lastSingles.length){
+    html += '<div class="group" data-singles="1"><h3>Singles — ' + lastSingles.length + ' image' + (lastSingles.length === 1 ? '' : 's') + ' with no near-duplicate</h3>'
+      + '<div class="grid">' + lastSingles.map(id => {
+        const chk = (checkedMap && id in checkedMap) ? checkedMap[id] : false;
+        return cardHtml(j.files[id], id, false, false, true, null, j.algo, chk);
+      }).join('') + '</div>'
+      + '<div class="row"><button class="del-group">Delete checked singles</button>'
+      + '<span class="note">Click any single photo to browse all singles in the lightbox (← →, Space to mark for delete, X to delete now).</span></div></div>';
   }
   box.innerHTML = html;
   updateBulkDeleteBtn();
@@ -1463,7 +1509,7 @@ function render(j){
 
 // ---- Photo preview (lightbox) ----
 const dlg = $('#viewer');
-let vw = {list: [], idx: 0, gi: -1, compare: false};
+let vw = {list: [], idx: 0, gi: -1, compare: false}; // gi === -2 means Singles gallery
 let savedScrollY = 0;
 function lockScroll(){
   savedScrollY = window.scrollY;
@@ -1477,11 +1523,22 @@ function unlockScroll(){
   document.body.style.width = '';
   window.scrollTo(0, savedScrollY);
 }
+function getViewerSections(){
+  // Every duplicate group + Singles (if non-empty) as browsable sections in order.
+  const secs = lastStable.map((g, gi) => ({gi, list: g.members.slice()}));
+  if(lastSingles.length) secs.push({gi: -2, list: lastSingles.slice()});
+  return secs;
+}
 function openViewer(id){
   if(!lastData) return;
   const gi = lastStable.findIndex(g => g.members.includes(id));
-  if(gi >= 0){ vw = {list: lastStable[gi].members.slice(), idx: lastStable[gi].members.indexOf(id), gi, compare: vw.compare}; }
-  else { vw = {list: [id], idx: 0, gi: -1, compare: false}; }
+  if(gi >= 0){
+    vw = {list: lastStable[gi].members.slice(), idx: lastStable[gi].members.indexOf(id), gi, compare: vw.compare};
+  } else if(lastSingles.includes(id)){
+    vw = {list: lastSingles.slice(), idx: lastSingles.indexOf(id), gi: -2, compare: false};
+  } else {
+    vw = {list: [id], idx: 0, gi: -1, compare: false};
+  }
   lockScroll();
   showViewer();
   dlg.showModal();
@@ -1491,6 +1548,16 @@ function isMarkedForDelete(id){
   const cb = document.querySelector('#results .pick[data-id="' + id + '"]');
   return cb ? cb.checked : false;
 }
+function stepGroup(d){
+  const secs = getViewerSections();
+  if(!secs.length) return;
+  const curIdx = secs.findIndex(s => s.gi === vw.gi);
+  const nextIdx = curIdx + d;
+  if(nextIdx < 0 || nextIdx >= secs.length) return;
+  const sec = secs[nextIdx];
+  vw = {list: sec.list, idx: 0, gi: sec.gi, compare: sec.gi >= 0 ? vw.compare : false};
+  showViewer();
+}
 function showViewer(){
   const id = vw.list[vw.idx];
   const f = lastData.files[id];
@@ -1498,22 +1565,34 @@ function showViewer(){
   img.src = displayUrl(id);
   img.alt = f.orig;
   img.classList.remove('zoom');
-  const isKeeper = vw.gi >= 0 && id === lastStable[vw.gi].keeper;
-  const isSharpest = vw.gi >= 0 && id === lastStable[vw.gi].sharpest;
+  const isDupGroup = vw.gi >= 0 && lastStable[vw.gi];
+  const isSingles = vw.gi === -2;
+  const isKeeper = isDupGroup && id === lastStable[vw.gi].keeper;
+  const isSharpest = isDupGroup && lastStable[vw.gi].members.length > 1 && id === lastStable[vw.gi].sharpest;
   const marked = isMarkedForDelete(id);
   const takenStr = fmtTaken(f.taken);
   let matchBadge = '';
-  if(vw.gi >= 0 && !isKeeper){
+  if(isDupGroup && !isKeeper){
     const kf = lastData.files[lastStable[vw.gi].keeper];
     const m = matchInfoJs(f, kf, lastData.algo);
     if(m) matchBadge = ' · <span class="badge ' + m.cls + '">' + esc(m.text) + '</span>';
   }
-  const statusBadge = vw.gi >= 0
+  const hasPick = !!document.querySelector('#results .pick[data-id="' + id + '"]');
+  const statusBadge = hasPick
     ? (marked ? ' · <span class="badge del">Marked for delete</span>' : ' · <span class="badge">Keeping</span>')
     : '';
-  $('#vcount').textContent = vw.gi >= 0
-    ? 'Group ' + (vw.gi+1) + ' — photo ' + (vw.idx+1) + ' of ' + vw.list.length
-    : 'Single photo';
+  const secs = getViewerSections();
+  const secPos = secs.findIndex(s => s.gi === vw.gi);
+  if(isDupGroup){
+    $('#vcount').textContent = 'Group ' + (vw.gi+1) + ' of ' + lastStable.length + ' — photo ' + (vw.idx+1) + ' of ' + vw.list.length;
+  } else if(isSingles){
+    $('#vcount').textContent = 'Singles — photo ' + (vw.idx+1) + ' of ' + vw.list.length;
+  } else {
+    $('#vcount').textContent = 'Photo ' + (vw.idx+1) + ' of ' + vw.list.length;
+  }
+  const gp = $('#vgprev'), gn = $('#vgnext');
+  if(gp) gp.disabled = secPos <= 0;
+  if(gn) gn.disabled = secPos < 0 || secPos >= secs.length - 1;
   $('#vmeta').innerHTML = esc(f.orig) + ' · ' + f.w + '×' + f.h + ' · ' + fmt(f.size)
     + (takenStr ? ' · 🕒 ' + esc(takenStr) : '')
     + (isKeeper ? ' · <span class="badge">Suggested keeper</span>' : '')
@@ -1521,16 +1600,16 @@ function showViewer(){
     + matchBadge + statusBadge;
   $('#vprev').disabled = vw.idx === 0;
   $('#vnext').disabled = vw.idx === vw.list.length - 1;
-  $('#vkeeper').disabled = vw.gi < 0;
+  $('#vkeeper').disabled = !isDupGroup || lastStable[vw.gi].members.length < 2;
   const tbtn = $('#vtoggle');
   if(tbtn){
-    tbtn.disabled = vw.gi < 0;
-    tbtn.textContent = marked ? 'Keep this photo too (Space)' : 'Mark for delete (Space)';
+    tbtn.disabled = !hasPick;
+    tbtn.textContent = marked ? 'Keep this photo (Space)' : 'Mark for delete (Space)';
   }
   const cbtn = $('#vcompare');
   const cpane = $('#vcompare-pane');
   const mlabel = $('#vmain-label');
-  const canCompare = vw.gi >= 0 && !isKeeper;
+  const canCompare = isDupGroup && !isKeeper;
   if(cbtn){
     cbtn.disabled = !canCompare;
     cbtn.textContent = (vw.compare && canCompare) ? 'Hide keeper compare (C)' : 'Compare with keeper (C)';
@@ -1553,9 +1632,10 @@ function showViewer(){
   $('#vstrip').innerHTML = vw.list.map((m, i) =>
     '<button data-i="' + i + '" class="' + (i === vw.idx ? 'on ' : '') + (isMarkedForDelete(m) ? 'marked' : '') + '" aria-label="Photo ' + (i+1) + '">'
     + '<img src="thumbs/' + esc(m) + '.jpg" alt=""></button>').join('');
+  const activeThumb = $('#vstrip button.on');
+  if(activeThumb) activeThumb.scrollIntoView({block:'nearest', inline:'center'});
 }
 function toggleMarkCurrent(){
-  if(vw.gi < 0) return;
   const id = vw.list[vw.idx];
   const cb = document.querySelector('#results .pick[data-id="' + id + '"]');
   if(!cb) return;
@@ -1573,27 +1653,58 @@ function stepViewer(d){
   if(n !== vw.idx){ vw.idx = n; showViewer(); }
 }
 function setKeeperCurrent(){
-  if(vw.gi < 0) return;
+  if(vw.gi < 0 || !lastStable[vw.gi]) return;
   const id = vw.list[vw.idx];
+  const checkedMap = {};
+  document.querySelectorAll('#results .pick').forEach(c => { checkedMap[c.dataset.id] = c.checked; });
+  lastStable[vw.gi].members.forEach(m => { checkedMap[m] = (m !== id); });
   lastStable[vw.gi].keeper = id;
-  render(lastData);
+  render(lastData, true, checkedMap);
   showViewer();
   $('#status').textContent = 'Keeper set to ' + lastData.files[id].orig + ' — the rest in this group are checked for delete.';
 }
 async function viewerDelete(){
   const id = vw.list[vw.idx];
+  const oldGi = vw.gi;
   const oldList = vw.list.slice();
   if(!(await deleteFiles([id]))) return;
   if(!dlg.open) return;
   const still = oldList.filter(x => lastData.files[x]);
-  if(!still.length){ closeViewer(); return; }
-  const gi = lastStable.findIndex(g => g.members.some(m => still.includes(m)));
-  if(gi >= 0){ vw = {list: lastStable[gi].members.slice(), idx: Math.min(vw.idx, lastStable[gi].members.length - 1), gi, compare: vw.compare}; }
-  else { vw = {list: still.slice(0, 1), idx: 0, gi: -1, compare: false}; }
-  showViewer();
+  if(oldGi === -2){
+    if(lastSingles.length){
+      vw = {list: lastSingles.slice(), idx: Math.min(vw.idx, lastSingles.length - 1), gi: -2, compare: false};
+      showViewer();
+    } else {
+      const secs = getViewerSections();
+      if(secs.length){ vw = {list: secs[secs.length - 1].list, idx: 0, gi: secs[secs.length - 1].gi, compare: false}; showViewer(); }
+      else closeViewer();
+    }
+    return;
+  }
+  if(still.length){
+    const gi = lastStable.findIndex(g => g.members.some(m => still.includes(m)));
+    if(gi >= 0){
+      vw = {list: lastStable[gi].members.slice(), idx: Math.min(vw.idx, lastStable[gi].members.length - 1), gi, compare: vw.compare};
+      showViewer();
+      return;
+    }
+  }
+  // Entire group was deleted — advance to next section or close.
+  const secs = getViewerSections();
+  if(secs.length){
+    const nextSec = secs[Math.min(oldGi, secs.length - 1)] || secs[0];
+    vw = {list: nextSec.list, idx: 0, gi: nextSec.gi, compare: false};
+    showViewer();
+  } else {
+    closeViewer();
+  }
 }
 dlg.addEventListener('close', unlockScroll);
+dlg.addEventListener('click', e => { if(e.target === dlg) closeViewer(); });
+$('#trashdlg').addEventListener('click', e => { if(e.target === $('#trashdlg')) $('#trashdlg').close(); });
 $('#vclose').addEventListener('click', closeViewer);
+$('#vgprev').addEventListener('click', () => stepGroup(-1));
+$('#vgnext').addEventListener('click', () => stepGroup(1));
 $('#vprev').addEventListener('click', () => stepViewer(-1));
 $('#vnext').addEventListener('click', () => stepViewer(1));
 $('#vkeeper').addEventListener('click', setKeeperCurrent);
@@ -1610,6 +1721,8 @@ $('#vstrip').addEventListener('click', e => {
 dlg.addEventListener('keydown', e => {
   if(e.key === 'ArrowLeft'){ e.preventDefault(); stepViewer(-1); }
   else if(e.key === 'ArrowRight'){ e.preventDefault(); stepViewer(1); }
+  else if(e.key === 'ArrowUp' || e.key === '['){ e.preventDefault(); stepGroup(-1); }
+  else if(e.key === 'ArrowDown' || e.key === ']'){ e.preventDefault(); stepGroup(1); }
   else if(e.key === 'k' || e.key === 'K'){ setKeeperCurrent(); }
   else if(e.key === ' '){ e.preventDefault(); toggleMarkCurrent(); }
   else if(e.key === 'c' || e.key === 'C'){ toggleCompare(); }
