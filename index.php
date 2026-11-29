@@ -89,14 +89,35 @@ function display_path($id) {
         ? __DIR__ . '/display/' . pathinfo($id, PATHINFO_FILENAME) . '.jpg'
         : __DIR__ . '/uploads/' . $id;
 }
-function make_display_copy($orig, $dst) {
+function make_display_copy($orig, $dst, &$meta = null) {
     // JPEG preview/hash source for a HEIC original. Returns bool.
+    // Also reads original post-orientation dimensions + EXIF taken time in one Imagick decode.
     if (!class_exists('Imagick')) return false;
     try {
         $im = new Imagick($orig);
         $im->autoOrient(); // bake rotation into pixels (tag becomes 1)
+        if ($meta !== null) {
+            $meta['w'] = $im->getImageWidth();
+            $meta['h'] = $im->getImageHeight();
+            $t_found = 0;
+            foreach (['exif:DateTimeOriginal', 'exif:DateTimeDigitized', 'exif:DateTime'] as $k) {
+                $v = $im->getImageProperty($k);
+                if (!$v) continue;
+                $s = (string)$v;
+                $t = strtotime(substr($s, 0, 4) . '-' . substr($s, 5, 2) . '-' . substr($s, 8, 2) . substr($s, 10));
+                if ($t) { $t_found = $t; break; }
+            }
+            $meta['taken'] = $t_found;
+        }
+        // Cap display copy to 1600px on the longest side: crisp in the lightbox,
+        // ~4-5x smaller on disk, and much faster for GD to decode/thumbnail.
+        $w = $im->getImageWidth();
+        $h = $im->getImageHeight();
+        if ($w > 1600 || $h > 1600) {
+            $im->thumbnailImage(1600, 1600, true);
+        }
         $im->setImageFormat('jpeg');
-        $im->setImageCompressionQuality(90);
+        $im->setImageCompressionQuality(85);
         $ok = $im->writeImage($dst);
         $im->clear();
         return $ok && is_file($dst);
@@ -548,8 +569,12 @@ if ($action === 'process') {
     $done = 0;
     $updates = [];
     $missing = [];
+    $t_start = microtime(true);
     foreach ($state['files'] as $id => $f) {
-        if ($done >= PROCESS_BATCH) break;
+        // Time-boxed batching: stop after PROCESS_BATCH items OR after 8 seconds
+        // (with at least 1 item done) so APISIX/LiteSpeed never hits a 504 timeout
+        // on heavy HEIC batches!
+        if ($done >= PROCESS_BATCH || ($done > 0 && (microtime(true) - $t_start) >= 8.0)) break;
         $thumb = __DIR__ . '/thumbs/' . $id . '.jpg';
         $need_dhash = empty($f['dhash']);
         $need_phash = empty($f['phash']);
@@ -564,27 +589,26 @@ if ($action === 'process') {
         // Hash/thumbnail source: the JPEG display copy for HEIC originals
         // (GD can't read HEIC), the original file for everything else.
         $src = display_path($id);
-        if ($src !== $p) {
-            if (!is_file($src) && !make_display_copy($p, $src)) {
-                @unlink($p);
-                $missing[] = $id;
-                continue;
-            }
-            if ($need_taken && class_exists('Imagick')) {
-                try {
-                    $im = new Imagick($p);
-                    $t_found = 0;
-                    foreach (['exif:DateTimeOriginal', 'exif:DateTimeDigitized', 'exif:DateTime'] as $k) {
-                        $v = $im->getImageProperty($k);
-                        if (!$v) continue;
-                        $s = (string)$v;
-                        $t = strtotime(substr($s, 0, 4) . '-' . substr($s, 5, 2) . '-' . substr($s, 8, 2) . substr($s, 10));
-                        if ($t) { $t_found = $t; break; }
-                    }
-                    $im->clear();
-                    $f['taken'] = $t_found;
+        $is_heic = ($src !== $p);
+        if ($is_heic) {
+            if (!is_file($src)) {
+                $hmeta = [];
+                if (!make_display_copy($p, $src, $hmeta)) {
+                    @unlink($p);
+                    $missing[] = $id;
+                    continue;
+                }
+                if (!empty($hmeta['w']) && !empty($hmeta['h'])) {
+                    $f['w'] = $hmeta['w'];
+                    $f['h'] = $hmeta['h'];
+                }
+                if ($need_taken && array_key_exists('taken', $hmeta)) {
+                    $f['taken'] = $hmeta['taken'];
                     $need_taken = false;
-                } catch (Exception $e) {}
+                }
+            } elseif ($need_taken) {
+                $f['taken'] = exif_taken($src);
+                $need_taken = false;
             }
         }
         if ($need_dhash || $need_phash || $need_colour || $need_sharp || $need_thumb || empty($f['w']) || empty($f['h'])) {
@@ -593,12 +617,14 @@ if ($action === 'process') {
             // of resampling the full 12MP image 5 separate times!
             $img = load_image_fixed($src);
             if ($img) {
-                $f['w'] = imagesx($img);
-                $f['h'] = imagesy($img);
+                if (!$is_heic || empty($f['w']) || empty($f['h'])) {
+                    $f['w'] = imagesx($img);
+                    $f['h'] = imagesy($img);
+                }
                 if ($need_thumb) {
                     $t = make_thumb_from_gd($img, $thumb);
                 } else {
-                    $w = $f['w']; $h = $f['h'];
+                    $w = imagesx($img); $h = imagesy($img);
                     $tw = min(400, $w); $th = (int)round($h * $tw / max(1, $w));
                     $t = imagecreatetruecolor($tw, $th);
                     imagecopyresampled($t, $img, 0, 0, 0, 0, $tw, $th, $w, $h);
@@ -1092,9 +1118,23 @@ function uploadBatch(batch, onprog){
   });
 }
 async function processAll(onUpdate){
+  let retries = 0;
   for(;;){
     const r = await fetch('?action=process');
-    const j = await r.json();
+    const txt = await r.text();
+    let j;
+    try {
+      j = JSON.parse(txt);
+    } catch(err){
+      if(retries < 5 && (r.status === 502 || r.status === 503 || r.status === 504 || r.status >= 500)){
+        retries++;
+        $('#status').textContent = 'Server busy processing large photos (HTTP ' + r.status + ') — retrying (' + retries + '/5)…';
+        await new Promise(res => setTimeout(res, 1500));
+        continue;
+      }
+      throw new Error('Server returned HTTP ' + r.status + ' while processing photos.');
+    }
+    retries = 0;
     const done = j.total - j.remaining;
     const msg = 'Hashing & scoring sharpness… ' + done + ' / ' + j.total + ' done';
     $('#status').textContent = msg;
