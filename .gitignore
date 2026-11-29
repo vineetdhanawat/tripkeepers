@@ -1,0 +1,19 @@
+# SSH keys, env files & local credentials
+.ssh/
+*.pem
+*.key
+*.pub
+.env
+.env.*
+
+# Runtime uploaded photos, thumbnails, display copies, trash & state
+uploads/
+thumbs/
+display/
+trash/
+data/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+error_log

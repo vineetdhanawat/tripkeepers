@@ -1,0 +1,5 @@
+# Disable directory listing and block direct web access to internal state/lock files.
+Options -Indexes
+<FilesMatch "^(state\.json|state\.lock)$">
+  Require all denied
+</FilesMatch>

@@ -1,0 +1,1630 @@
+<?php
+// TripKeepers — Photo Dedup Service
+// Single-file PHP application (no database, no external APIs).
+define('DEDUP_PASSWORD', '');
+define('MAX_BATCH', 20);
+define('PROCESS_BATCH', 25);
+define('AUTO_DELETE_DAYS', 7);
+define('DEDUP_STORAGE_LIMIT_MB', 2048);
+
+$BASE = __DIR__;
+foreach (['uploads', 'thumbs', 'trash', 'data', 'display'] as $d) {
+    if (!is_dir("$BASE/$d")) @mkdir("$BASE/$d", 0755, true);
+}
+session_start();
+
+// ---- password gate (only when a password is set) ----
+if (DEDUP_PASSWORD !== '') {
+    if (isset($_GET['action']) && $_GET['action'] === 'logout') {
+        unset($_SESSION['dedup_auth']);
+        session_write_close();
+        header('Location: ./');
+        exit;
+    }
+    if (empty($_SESSION['dedup_auth'])) {
+        if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['password'])) {
+            if (hash_equals(DEDUP_PASSWORD, (string)$_POST['password'])) {
+                $_SESSION['dedup_auth'] = 1;
+                session_write_close();
+                header('Location: ./');
+                exit;
+            }
+            $login_error = 'Wrong password.';
+        }
+        session_write_close();
+        header('Content-Type: text/html; charset=utf-8');
+        echo '<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>TripKeepers — sign in</title>'
+            . '<body style="font-family:system-ui,sans-serif;max-width:420px;margin:15vh auto;padding:0 20px">'
+            . '<h1>TripKeepers</h1><p style="color:#666;margin-top:0">Photo dedup service — enter the password to continue.</p>'
+            . (isset($login_error) ? '<p style="color:#b00">' . htmlspecialchars($login_error) . '</p>' : '')
+            . '<form method="post"><input type="password" name="password" autofocus style="padding:10px;width:100%;box-sizing:border-box">'
+            . '<p><button style="padding:10px 18px">Sign in</button></p></form></body>';
+        exit;
+    }
+}
+// Release PHP session lock immediately so parallel uploads don't block each other.
+session_write_close();
+
+function state_path() { return __DIR__ . '/data/state.json'; }
+function state_lock_path() { return __DIR__ . '/data/state.lock'; }
+function load_state() {
+    $p = state_path();
+    if (!is_file($p)) return ['files' => [], 'trash' => []];
+    $fp = @fopen($p, 'rb');
+    if (!$fp) return ['files' => [], 'trash' => []];
+    @flock($fp, LOCK_SH);
+    $raw = stream_get_contents($fp);
+    @flock($fp, LOCK_UN);
+    fclose($fp);
+    $s = json_decode((string)$raw, true);
+    if (!is_array($s) || !isset($s['files'])) return ['files' => [], 'trash' => []];
+    if (!isset($s['trash']) || !is_array($s['trash'])) $s['trash'] = [];
+    return $s;
+}
+function save_state($s) {
+    file_put_contents(state_path(), json_encode($s, JSON_PRETTY_PRINT), LOCK_EX);
+}
+function update_state(callable $fn) {
+    // Atomic read-modify-write under an exclusive lock file so parallel
+    // upload/process/delete requests never overwrite each other's updates.
+    $lfp = fopen(state_lock_path(), 'c+');
+    if ($lfp) flock($lfp, LOCK_EX);
+    $p = state_path();
+    $s = is_file($p) ? json_decode((string)file_get_contents($p), true) : null;
+    if (!is_array($s) || !isset($s['files'])) $s = ['files' => [], 'trash' => []];
+    if (!isset($s['trash']) || !is_array($s['trash'])) $s['trash'] = [];
+    $res = $fn($s);
+    file_put_contents($p, json_encode($s, JSON_PRETTY_PRINT), LOCK_EX);
+    if ($lfp) { flock($lfp, LOCK_UN); fclose($lfp); }
+    return $res;
+}
+function is_heic_id($id) {
+    $e = strtolower(pathinfo((string)$id, PATHINFO_EXTENSION));
+    return in_array($e, ['heic', 'heif', 'hif'], true);
+}
+function display_path($id) {
+    // JPEG copy for HEIC files (browsers can't show HEIC, GD can't read it);
+    // the original file itself for everything else.
+    return is_heic_id($id)
+        ? __DIR__ . '/display/' . pathinfo($id, PATHINFO_FILENAME) . '.jpg'
+        : __DIR__ . '/uploads/' . $id;
+}
+function make_display_copy($orig, $dst) {
+    // JPEG preview/hash source for a HEIC original. Returns bool.
+    if (!class_exists('Imagick')) return false;
+    try {
+        $im = new Imagick($orig);
+        $im->autoOrient(); // bake rotation into pixels (tag becomes 1)
+        $im->setImageFormat('jpeg');
+        $im->setImageCompressionQuality(90);
+        $ok = $im->writeImage($dst);
+        $im->clear();
+        return $ok && is_file($dst);
+    } catch (Exception $e) { return false; }
+}
+function purge_expired() {
+    $days = (int)AUTO_DELETE_DAYS;
+    if ($days <= 0) return;
+    $cutoff = time() - $days * 86400;
+    $state = load_state();
+    $expired = [];
+    foreach ($state['files'] as $id => $f) {
+        $p = __DIR__ . '/uploads/' . $id;
+        $mtime = is_file($p) ? filemtime($p) : 0;
+        if ($mtime && $mtime < $cutoff) $expired[] = $id;
+    }
+    if ($expired) {
+        update_state(function (&$s) use ($expired, $cutoff) {
+            foreach ($expired as $id) {
+                $p = __DIR__ . '/uploads/' . $id;
+                $mtime = is_file($p) ? filemtime($p) : 0;
+                if ($mtime && $mtime < $cutoff) {
+                    @unlink($p);
+                    @unlink(__DIR__ . '/thumbs/' . $id . '.jpg');
+                    @unlink(display_path($id));
+                    unset($s['files'][$id]);
+                }
+            }
+        });
+        $state = load_state();
+    }
+    // Orphan uploads not in state (e.g. interrupted upload), same rule.
+    foreach (glob(__DIR__ . '/uploads/*') ?: [] as $p) {
+        if (is_file($p) && !isset($state['files'][basename($p)]) && filemtime($p) < $cutoff) {
+            @unlink($p);
+            @unlink(__DIR__ . '/thumbs/' . basename($p) . '.jpg');
+            @unlink(display_path(basename($p)));
+        }
+    }
+    // Orphan display copies whose original is gone (only clean up if older than 60s to avoid racing active uploads).
+    foreach (glob(__DIR__ . '/display/*') ?: [] as $d) {
+        if (filemtime($d) < time() - 60) {
+            $base = pathinfo($d, PATHINFO_FILENAME);
+            if (!glob(__DIR__ . '/uploads/' . $base . '.*')) @unlink($d);
+        }
+    }
+    // Trash: permanently delete files whose trash time is older than the window.
+    $purged_trash = [];
+    foreach (glob(__DIR__ . '/trash/*') ?: [] as $t) {
+        if (is_file($t) && filemtime($t) < $cutoff) {
+            @unlink($t);
+            $purged_trash[] = basename($t);
+        }
+    }
+    if ($purged_trash) {
+        update_state(function (&$s) use ($purged_trash) {
+            foreach ($purged_trash as $id) unset($s['trash'][$id]);
+        });
+    }
+}
+function json_out($d) {
+    header('Content-Type: application/json');
+    echo json_encode($d);
+    exit;
+}
+function hamming_hex($a, $b) {
+    // Both are 16-char hex (64 bits). Count differing bits.
+    $n = 0;
+    for ($i = 0; $i < 16; $i++) {
+        $x = hexdec($a[$i]) ^ hexdec($b[$i]);
+        while ($x) { $n += $x & 1; $x >>= 1; }
+    }
+    return $n;
+}
+function load_image_fixed($path) {
+    // Returns GD image with EXIF orientation applied, or false.
+    $info = @getimagesize($path);
+    if (!$info) return false;
+    $data = file_get_contents($path);
+    $img = @imagecreatefromstring($data);
+    if (!$img) return false;
+    if ($info[2] === IMAGETYPE_JPEG && function_exists('exif_read_data')) {
+        $exif = @exif_read_data($path);
+        $o = (int)($exif['Orientation'] ?? 1);
+        if ($o === 3) $img = imagerotate($img, 180, 0);
+        elseif ($o === 6) $img = imagerotate($img, -90, 0);
+        elseif ($o === 8) $img = imagerotate($img, 90, 0);
+        elseif ($o === 2) imageflip($img, IMG_FLIP_HORIZONTAL);
+        elseif ($o === 4) imageflip($img, IMG_FLIP_VERTICAL);
+        elseif ($o === 5) { imageflip($img, IMG_FLIP_VERTICAL); $img = imagerotate($img, -90, 0); }
+        elseif ($o === 7) { imageflip($img, IMG_FLIP_HORIZONTAL); $img = imagerotate($img, -90, 0); }
+    }
+    return $img;
+}
+function dhash_hex_from_small($small) {
+    // $small is a 9x8 greyscale GD image. Returns 16-char hex (64 bits).
+    $bits = '';
+    for ($y = 0; $y < 8; $y++) {
+        for ($x = 0; $x < 8; $x++) {
+            $l = (imagecolorat($small, $x, $y) >> 16) & 0xff;
+            $r = (imagecolorat($small, $x + 1, $y) >> 16) & 0xff;
+            $bits .= ($l > $r) ? '1' : '0';
+        }
+    }
+    $hex = '';
+    for ($i = 0; $i < 64; $i += 4) $hex .= dechex(bindec(substr($bits, $i, 4)));
+    return $hex;
+}
+function dhash_from_gd($img) {
+    $small = imagecreatetruecolor(9, 8);
+    imagecopyresampled($small, $img, 0, 0, 0, 0, 9, 8, imagesx($img), imagesy($img));
+    imagefilter($small, IMG_FILTER_GRAYSCALE);
+    $hex = dhash_hex_from_small($small);
+    imagedestroy($small);
+    return $hex;
+}
+function dhash_hex($path) {
+    $img = load_image_fixed($path);
+    if (!$img) return null;
+    $hex = dhash_from_gd($img);
+    imagedestroy($img);
+    return $hex;
+}
+function phash_from_gd($img) {
+    $small = imagecreatetruecolor(32, 32);
+    imagecopyresampled($small, $img, 0, 0, 0, 0, 32, 32, imagesx($img), imagesy($img));
+    imagefilter($small, IMG_FILTER_GRAYSCALE);
+    $px = [];
+    for ($y = 0; $y < 32; $y++) for ($x = 0; $x < 32; $x++) $px[$y][$x] = (imagecolorat($small, $x, $y) >> 16) & 0xff;
+    imagedestroy($small);
+    static $cos = null;
+    if ($cos === null) {
+        $cos = [];
+        for ($u = 0; $u < 32; $u++) for ($x = 0; $x < 32; $x++) $cos[$u][$x] = cos(M_PI * $u * (2 * $x + 1) / 64);
+    }
+    $tmp = []; $dct = [];
+    for ($y = 0; $y < 32; $y++) for ($u = 0; $u < 8; $u++) {
+        $s = 0; for ($x = 0; $x < 32; $x++) $s += $px[$y][$x] * $cos[$u][$x];
+        $tmp[$y][$u] = $s;
+    }
+    for ($v = 0; $v < 8; $v++) for ($u = 0; $u < 8; $u++) {
+        $s = 0; for ($y = 0; $y < 32; $y++) $s += $tmp[$y][$u] * $cos[$v][$y];
+        $dct[$v][$u] = $s;
+    }
+    $vals = [];
+    for ($y = 0; $y < 8; $y++) {
+        for ($x = 0; $x < 8; $x++) {
+            if ($y === 0 && $x === 0) continue; // Exclude DC component from median
+            $vals[] = $dct[$y][$x];
+        }
+    }
+    sort($vals);
+    $med = $vals[31]; // Median of 63 AC coefficients
+    $bits = '';
+    for ($y = 0; $y < 8; $y++) {
+        for ($x = 0; $x < 8; $x++) {
+            if ($y === 0 && $x === 0) { $bits .= '0'; continue; }
+            $bits .= ($dct[$y][$x] > $med) ? '1' : '0';
+        }
+    }
+    $hex = '';
+    for ($i = 0; $i < 64; $i += 4) $hex .= dechex(bindec(substr($bits, $i, 4)));
+    return $hex;
+}
+function phash_hex($path) {
+    $img = load_image_fixed($path);
+    if (!$img) return null;
+    $hex = phash_from_gd($img);
+    imagedestroy($img);
+    return $hex;
+}
+function colour_from_gd($img) {
+    // 64-bin RGB histogram (4 bins per channel) over a 64x64 sample.
+    // Layout-blind: reframing barely moves it; same palette, different
+    // content will also match, so it is a recall booster, not a verdict.
+    $small = imagecreatetruecolor(64, 64);
+    imagecopyresampled($small, $img, 0, 0, 0, 0, 64, 64, imagesx($img), imagesy($img));
+    $bins = array_fill(0, 64, 0);
+    for ($y = 0; $y < 64; $y++) for ($x = 0; $x < 64; $x++) {
+        $c = imagecolorat($small, $x, $y);
+        $r = ($c >> 16) & 0xff; $g = ($c >> 8) & 0xff; $b = $c & 0xff;
+        $bins[(($r >> 6) << 4) | (($g >> 6) << 2) | ($b >> 6)]++;
+    }
+    imagedestroy($small);
+    return $bins;
+}
+function colour_hist($path) {
+    $img = load_image_fixed($path);
+    if (!$img) return null;
+    $bins = colour_from_gd($img);
+    imagedestroy($img);
+    return $bins;
+}
+function sharpness_from_gd($img) {
+    // Laplacian energy (mean squared second derivative) on a 128x128 greyscale
+    // sample. Higher = sharper edges / more in-focus detail.
+    $small = imagecreatetruecolor(128, 128);
+    imagecopyresampled($small, $img, 0, 0, 0, 0, 128, 128, imagesx($img), imagesy($img));
+    imagefilter($small, IMG_FILTER_GRAYSCALE);
+    $g = [];
+    for ($y = 0; $y < 128; $y++) {
+        $row = [];
+        for ($x = 0; $x < 128; $x++) $row[$x] = (imagecolorat($small, $x, $y) >> 16) & 0xff;
+        $g[$y] = $row;
+    }
+    imagedestroy($small);
+    $sum = 0.0; $sum2 = 0.0; $n = 126 * 126;
+    for ($y = 1; $y < 127; $y++) {
+        for ($x = 1; $x < 127; $x++) {
+            $lap = 4 * $g[$y][$x] - $g[$y - 1][$x] - $g[$y + 1][$x] - $g[$y][$x - 1] - $g[$y][$x + 1];
+            $sum += $lap;
+            $sum2 += $lap * $lap;
+        }
+    }
+    $mean = $sum / $n;
+    $var = ($sum2 / $n) - ($mean * $mean);
+    return round(max(0.1, $var), 1);
+}
+function exif_taken($path) {
+    // Unix timestamp from EXIF capture time, or 0 when absent.
+    if (!function_exists('exif_read_data')) return 0;
+    $exif = @exif_read_data($path);
+    if (!$exif) return 0;
+    foreach (['DateTimeOriginal', 'DateTimeDigitized', 'DateTime'] as $k) {
+        if (empty($exif[$k])) continue;
+        $s = (string)$exif[$k];
+        $t = strtotime(substr($s, 0, 4) . '-' . substr($s, 5, 2) . '-' . substr($s, 8, 2) . substr($s, 10));
+        if ($t) return $t;
+    }
+    return 0;
+}
+function hist_intersection($a, $b) {
+    $s = 0; $ta = 0;
+    for ($i = 0; $i < 64; $i++) { $s += min($a[$i], $b[$i]); $ta += $a[$i]; }
+    return $ta ? $s / $ta : 0;
+}
+function make_thumb_from_gd($img, $dst) {
+    $w = imagesx($img); $h = imagesy($img);
+    $tw = 400; $th = (int)round($h * $tw / max(1, $w));
+    if ($w <= $tw) { $tw = $w; $th = $h; }
+    $t = imagecreatetruecolor($tw, $th);
+    imagecopyresampled($t, $img, 0, 0, 0, 0, $tw, $th, $w, $h);
+    imagejpeg($t, $dst, 82);
+    return $t;
+}
+function make_thumb($src, $dst) {
+    $img = load_image_fixed($src);
+    if (!$img) return false;
+    $t = make_thumb_from_gd($img, $dst);
+    imagedestroy($t);
+    imagedestroy($img);
+    return true;
+}
+function visual_match($a, $b, $algo, $thr) {
+    if ($algo === 'colour') {
+        if (empty($a['colour']) || empty($b['colour'])) return false;
+        return hist_intersection($a['colour'], $b['colour']) >= $thr;
+    }
+    $key = $algo === 'phash' ? 'phash' : 'dhash';
+    if (empty($a[$key]) || empty($b[$key])) return false;
+    return hamming_hex($a[$key], $b[$key]) <= $thr;
+}
+function very_loose_bar($algo) {
+    // The loosest bar for this algorithm, used by burst mode.
+    return $algo === 'colour' ? 0.80 : 20;
+}
+function compute_groups($files, $algo, $threshold, $time_window) {
+    // Union-find over hashed files. Exact MD5 matches group together too.
+    // Burst mode: photos taken within $time_window seconds also group when
+    // they pass the loosest visual bar for the chosen algorithm.
+    $ids = array_keys($files);
+    $parent = [];
+    foreach ($ids as $id) $parent[$id] = $id;
+    $find = function ($x) use (&$parent, &$find) {
+        while ($parent[$x] !== $x) { $parent[$x] = $parent[$parent[$x]]; $x = $parent[$x]; }
+        return $x;
+    };
+    $n = count($ids);
+    for ($i = 0; $i < $n; $i++) {
+        for ($j = $i + 1; $j < $n; $j++) {
+            $a = $files[$ids[$i]]; $b = $files[$ids[$j]];
+            $same = !empty($a['md5']) && $a['md5'] === $b['md5'];
+            $match = visual_match($a, $b, $algo, $threshold);
+            if (!$match && $time_window > 0 && !empty($a['taken']) && !empty($b['taken'])
+                && abs($a['taken'] - $b['taken']) <= $time_window) {
+                $match = visual_match($a, $b, $algo, very_loose_bar($algo));
+            }
+            if ($same || $match) {
+                $ra = $find($ids[$i]); $rb = $find($ids[$j]);
+                if ($ra !== $rb) $parent[$ra] = $rb;
+            }
+        }
+    }
+    $groups = [];
+    foreach ($ids as $id) $groups[$find($id)][] = $id;
+    // Keeper suggestion: largest resolution, then sharpest (Laplacian variance), tie-break larger file size.
+    $out = [];
+    foreach ($groups as $g) {
+        if (count($g) < 2) continue;
+        $best = $g[0];
+        $sharpest = $g[0];
+        foreach ($g as $id) {
+            $a = $files[$id]; $b = $files[$best];
+            $ra = ($a['w'] ?? 0) * ($a['h'] ?? 0);
+            $rb = ($b['w'] ?? 0) * ($b['h'] ?? 0);
+            $sa = (float)($a['sharpness'] ?? 0);
+            $sb = (float)($b['sharpness'] ?? 0);
+            if ($sa > (float)($files[$sharpest]['sharpness'] ?? 0)) $sharpest = $id;
+            if ($ra > $rb) {
+                $best = $id;
+            } elseif ($ra === $rb) {
+                if ($sa > 0 && $sb > 0 && abs($sa - $sb) / max($sa, $sb) > 0.03) {
+                    if ($sa > $sb) $best = $id;
+                } elseif (($a['size'] ?? 0) > ($b['size'] ?? 0)) {
+                    $best = $id;
+                }
+            }
+        }
+        $out[] = ['keeper' => $best, 'sharpest' => $sharpest, 'members' => $g];
+    }
+    // Biggest groups first.
+    usort($out, function ($a, $b) { return count($b['members']) <=> count($a['members']); });
+    return $out;
+}
+
+function dir_bytes($dir) {
+    $sum = 0; $count = 0;
+    foreach (glob($dir . '/*') ?: [] as $p) {
+        if (is_file($p)) { $sum += (int)@filesize($p); $count++; }
+    }
+    return [$sum, $count];
+}
+function detect_server_quota() {
+    // 1. Try cPanel datastore quota file (~/.cpanel/datastore/_Cpanel::Quota.pm__<user>)
+    $home = getenv('HOME') ?: (isset($_SERVER['HOME']) ? $_SERVER['HOME'] : dirname(dirname(__DIR__)));
+    foreach (glob($home . '/.cpanel/datastore/_Cpanel::Quota.pm__*') ?: [] as $qf) {
+        $j = @json_decode((string)@file_get_contents($qf), true);
+        if (is_array($j) && !empty($j['data']) && is_array($j['data']) && count($j['data']) >= 2 && $j['data'][1] > 0) {
+            return [
+                'source' => 'cpanel',
+                'used'   => (int)$j['data'][0],
+                'limit'  => (int)$j['data'][1],
+                'free'   => (int)max(0, $j['data'][1] - $j['data'][0]),
+            ];
+        }
+    }
+    // 2. Fallback to standard PHP disk_free_space / disk_total_space when enabled
+    if (function_exists('disk_free_space') && function_exists('disk_total_space')) {
+        $free = @disk_free_space(__DIR__);
+        $total = @disk_total_space(__DIR__);
+        if ($free !== false && $total !== false && $total > 0) {
+            return [
+                'source' => 'disk',
+                'used'   => (int)max(0, $total - $free),
+                'limit'  => (int)$total,
+                'free'   => (int)$free,
+            ];
+        }
+    }
+    return null;
+}
+function get_storage_info() {
+    [$up_bytes, $up_count] = dir_bytes(__DIR__ . '/uploads');
+    [$tr_bytes, $tr_count] = dir_bytes(__DIR__ . '/trash');
+    [$th_bytes]            = dir_bytes(__DIR__ . '/thumbs');
+    [$di_bytes]            = dir_bytes(__DIR__ . '/display');
+    $dedup_total = $up_bytes + $tr_bytes + $th_bytes + $di_bytes;
+    $app_limit = (int)DEDUP_STORAGE_LIMIT_MB * 1048576;
+    $srv = detect_server_quota();
+    // Effective ceiling for /dedup/ is the configured app budget, capped by actual server free space if lower.
+    $effective_limit = $app_limit;
+    if ($srv && ($dedup_total + $srv['free']) < $effective_limit) {
+        $effective_limit = $dedup_total + $srv['free'];
+    }
+    return [
+        'uploads_bytes' => $up_bytes,
+        'uploads_count' => $up_count,
+        'trash_bytes'   => $tr_bytes,
+        'trash_count'   => $tr_count,
+        'cache_bytes'   => $th_bytes + $di_bytes,
+        'dedup_bytes'   => $dedup_total,
+        'app_limit'     => $effective_limit,
+        'server'        => $srv,
+    ];
+}
+
+$action = $_GET['action'] ?? '';
+// Run expiry check only on initial page load or group refresh, not on every upload/process chunk.
+if ($action === '' || $action === 'groups') {
+    purge_expired();
+}
+$allowed_ext = ['jpg' => 'jpg', 'jpeg' => 'jpg', 'png' => 'png', 'webp' => 'webp', 'gif' => 'gif'];
+
+if ($action === 'upload' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    $added = []; $rejected = []; $new_entries = [];
+    $files = $_FILES['files'] ?? null;
+    if (!$files || !is_array($files['name'])) json_out(['added' => [], 'rejected' => [['name' => '', 'reason' => 'No files received.']]]);
+    $count = min(count($files['name']), MAX_BATCH);
+    for ($i = 0; $i < $count; $i++) {
+        $name = (string)$files['name'][$i];
+        if (($files['error'][$i] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+            $rejected[] = ['name' => $name, 'reason' => 'Upload failed (code ' . (int)$files['error'][$i] . ').'];
+            continue;
+        }
+        $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+        $is_heic = in_array($ext, ['heic', 'heif', 'hif'], true);
+        $taken = null;
+        if ($is_heic) {
+            // The ORIGINAL file is stored as-is. GD cannot read HEIC and
+            // browsers can't show it, so a JPEG copy (display/) is made in
+            // ?action=process for hashing/thumbnails/preview — downloads always get the original.
+            if (!class_exists('Imagick')) {
+                $rejected[] = ['name' => $name, 'reason' => 'HEIC is not supported on this server — convert to JPEG first.'];
+                continue;
+            }
+            $tmp = $files['tmp_name'][$i];
+            $info = [0, 0];
+        } else {
+            if (!isset($allowed_ext[$ext])) {
+                $rejected[] = ['name' => $name, 'reason' => 'Unsupported type. Use JPG, PNG, WebP, GIF or HEIC.'];
+                continue;
+            }
+            $tmp = $files['tmp_name'][$i];
+            $info = @getimagesize($tmp);
+            if (!$info) { $rejected[] = ['name' => $name, 'reason' => 'Not a readable image.']; continue; }
+        }
+        $md5 = md5_file($tmp);
+        $stored = substr($md5, 0, 12) . '_' . bin2hex(random_bytes(4)) . '.' . ($is_heic ? $ext : $allowed_ext[$ext]);
+        $dest = __DIR__ . '/uploads/' . $stored;
+        if (!move_uploaded_file($tmp, $dest)) { $rejected[] = ['name' => $name, 'reason' => 'Could not save file.']; continue; }
+        // Thumbnail + hash + HEIC display conversion happen in ?action=process
+        // so the upload endpoint returns immediately at full network speed.
+        $new_entries[$stored] = [
+            'stored' => $stored, 'orig' => $name, 'size' => filesize($dest),
+            'w' => $info[0], 'h' => $info[1], 'md5' => $md5, 'dhash' => null,
+            'phash' => null, 'colour' => null, 'sharpness' => null, 'taken' => $taken,
+        ];
+        $added[] = $stored;
+    }
+    $total = update_state(function (&$state) use ($new_entries) {
+        foreach ($new_entries as $k => $v) $state['files'][$k] = $v;
+        return count($state['files']);
+    });
+    json_out(['added' => $added, 'rejected' => $rejected, 'total' => $total]);
+}
+
+if ($action === 'process') {
+    $state = load_state();
+    $done = 0;
+    $updates = [];
+    $missing = [];
+    foreach ($state['files'] as $id => $f) {
+        if ($done >= PROCESS_BATCH) break;
+        $thumb = __DIR__ . '/thumbs/' . $id . '.jpg';
+        $need_dhash = empty($f['dhash']);
+        $need_phash = empty($f['phash']);
+        $need_colour = empty($f['colour']);
+        $need_sharp = empty($f['sharpness']);
+        // taken === null means unchecked; taken === 0 means checked & no EXIF date
+        $need_taken = !array_key_exists('taken', $f) || $f['taken'] === null;
+        $need_thumb = !is_file($thumb);
+        if (!$need_dhash && !$need_phash && !$need_colour && !$need_sharp && !$need_taken && !$need_thumb) continue;
+        $p = __DIR__ . '/uploads/' . $id;
+        if (!is_file($p)) { $missing[] = $id; continue; }
+        // Hash/thumbnail source: the JPEG display copy for HEIC originals
+        // (GD can't read HEIC), the original file for everything else.
+        $src = display_path($id);
+        if ($src !== $p) {
+            if (!is_file($src) && !make_display_copy($p, $src)) {
+                @unlink($p);
+                $missing[] = $id;
+                continue;
+            }
+            if ($need_taken && class_exists('Imagick')) {
+                try {
+                    $im = new Imagick($p);
+                    $t_found = 0;
+                    foreach (['exif:DateTimeOriginal', 'exif:DateTimeDigitized', 'exif:DateTime'] as $k) {
+                        $v = $im->getImageProperty($k);
+                        if (!$v) continue;
+                        $s = (string)$v;
+                        $t = strtotime(substr($s, 0, 4) . '-' . substr($s, 5, 2) . '-' . substr($s, 8, 2) . substr($s, 10));
+                        if ($t) { $t_found = $t; break; }
+                    }
+                    $im->clear();
+                    $f['taken'] = $t_found;
+                    $need_taken = false;
+                } catch (Exception $e) {}
+            }
+        }
+        if ($need_dhash || $need_phash || $need_colour || $need_sharp || $need_thumb || empty($f['w']) || empty($f['h'])) {
+            // Decode and orient the image ONCE, create the ~400px thumbnail ONCE,
+            // and compute all hashes/sharpness from the 400px thumbnail instead
+            // of resampling the full 12MP image 5 separate times!
+            $img = load_image_fixed($src);
+            if ($img) {
+                $f['w'] = imagesx($img);
+                $f['h'] = imagesy($img);
+                if ($need_thumb) {
+                    $t = make_thumb_from_gd($img, $thumb);
+                } else {
+                    $w = $f['w']; $h = $f['h'];
+                    $tw = min(400, $w); $th = (int)round($h * $tw / max(1, $w));
+                    $t = imagecreatetruecolor($tw, $th);
+                    imagecopyresampled($t, $img, 0, 0, 0, 0, $tw, $th, $w, $h);
+                }
+                imagedestroy($img); // Free full 12MP bitmap immediately
+                if ($need_dhash) $f['dhash'] = dhash_from_gd($t);
+                if ($need_phash) $f['phash'] = phash_from_gd($t);
+                if ($need_colour) $f['colour'] = colour_from_gd($t);
+                if ($need_sharp) $f['sharpness'] = sharpness_from_gd($t);
+                imagedestroy($t);
+            }
+        }
+        if ($need_taken) $f['taken'] = exif_taken($src);
+        $updates[$id] = $f;
+        $done++;
+    }
+    $stats = update_state(function (&$s) use ($updates, $missing) {
+        foreach ($missing as $id) unset($s['files'][$id]);
+        foreach ($updates as $id => $f) {
+            if (isset($s['files'][$id])) {
+                $s['files'][$id] = $f;
+            }
+        }
+        $rem = 0;
+        foreach ($s['files'] as $id => $f) {
+            $need_taken = !array_key_exists('taken', $f) || $f['taken'] === null;
+            if (empty($f['dhash']) || empty($f['phash']) || empty($f['colour']) || empty($f['sharpness']) || $need_taken || !is_file(__DIR__ . '/thumbs/' . $id . '.jpg')) $rem++;
+        }
+        return ['remaining' => $rem, 'total' => count($s['files'])];
+    });
+    json_out(['processed' => $done, 'remaining' => $stats['remaining'], 'total' => $stats['total']]);
+}
+
+if ($action === 'groups') {
+    $state = load_state();
+    $algo = $_GET['algo'] ?? 'dhash';
+    if (!in_array($algo, ['dhash', 'phash', 'colour'], true)) $algo = 'dhash';
+    $defaults = ['dhash' => 8, 'phash' => 8, 'colour' => 0.90];
+    $threshold = isset($_GET['threshold']) ? (float)$_GET['threshold'] : $defaults[$algo];
+    if ($algo === 'colour') $threshold = max(0, min(1, $threshold));
+    else $threshold = (int)max(0, min(20, $threshold));
+    $time_window = (int)($_GET['time_window'] ?? 0);
+    $time_window = max(0, min(3600, $time_window));
+    $groups = compute_groups($state['files'], $algo, $threshold, $time_window);
+    $singles = 0;
+    $in_group = [];
+    foreach ($groups as $g) foreach ($g['members'] as $m) $in_group[$m] = true;
+    foreach ($state['files'] as $id => $f) if (empty($in_group[$id])) $singles++;
+    json_out([
+        'files' => $state['files'], 'groups' => $groups, 'singles' => $singles,
+        'algo' => $algo, 'threshold' => $threshold, 'time_window' => $time_window,
+        'storage' => get_storage_info(),
+    ]);
+}
+
+if ($action === 'empty_trash' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    $purged = 0;
+    foreach (glob(__DIR__ . '/trash/*') ?: [] as $t) {
+        if (is_file($t) && @unlink($t)) $purged++;
+    }
+    update_state(function (&$state) {
+        $state['trash'] = [];
+    });
+    json_out(['purged' => $purged, 'storage' => get_storage_info()]);
+}
+
+if ($action === 'trash_list') {
+    $state = load_state();
+    $items = [];
+    foreach (glob(__DIR__ . '/trash/*') ?: [] as $t) {
+        if (!is_file($t)) continue;
+        $id = basename($t);
+        $meta = $state['trash'][$id] ?? null;
+        $items[] = [
+            'id'         => $id,
+            'orig'       => $meta['orig'] ?? $id,
+            'size'       => (int)($meta['size'] ?? @filesize($t)),
+            'w'          => (int)($meta['w'] ?? 0),
+            'h'          => (int)($meta['h'] ?? 0),
+            'deleted_at' => (int)($meta['deleted_at'] ?? @filemtime($t)),
+            'is_heic'    => is_heic_id($id),
+        ];
+    }
+    usort($items, function ($a, $b) { return $b['deleted_at'] <=> $a['deleted_at']; });
+    json_out(['items' => $items, 'storage' => get_storage_info()]);
+}
+
+if ($action === 'restore' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    $in = json_decode(file_get_contents('php://input'), true) ?: [];
+    $ids = (array)($in['files'] ?? []);
+    $restored = update_state(function (&$state) use ($ids) {
+        $out = [];
+        foreach ($ids as $id) {
+            $id = basename((string)$id);
+            $src = __DIR__ . '/trash/' . $id;
+            $dst = __DIR__ . '/uploads/' . $id;
+            if (!is_file($src)) continue;
+            if (!@rename($src, $dst)) continue;
+            @touch($dst);
+            $meta = $state['trash'][$id] ?? null;
+            unset($state['trash'][$id]);
+            if (is_array($meta)) {
+                unset($meta['deleted_at']);
+                $state['files'][$id] = $meta;
+            } else {
+                $is_heic = is_heic_id($id);
+                $info = [0, 0];
+                if ($is_heic && class_exists('Imagick')) {
+                    try {
+                        $im = new Imagick($dst);
+                        $im->autoOrient();
+                        $info = [$im->getImageWidth(), $im->getImageHeight()];
+                        $im->clear();
+                    } catch (Exception $e) {}
+                } else {
+                    $gi = @getimagesize($dst);
+                    if ($gi) $info = [$gi[0], $gi[1]];
+                }
+                $state['files'][$id] = [
+                    'stored' => $id, 'orig' => $id, 'size' => (int)@filesize($dst),
+                    'w' => $info[0], 'h' => $info[1], 'md5' => @md5_file($dst),
+                    'dhash' => null, 'phash' => null, 'colour' => null,
+                    'sharpness' => null, 'taken' => null,
+                ];
+            }
+            $out[] = $id;
+        }
+        return $out;
+    });
+    json_out(['restored' => $restored, 'storage' => get_storage_info()]);
+}
+
+if ($action === 'delete' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    $in = json_decode(file_get_contents('php://input'), true) ?: [];
+    $ids = (array)($in['files'] ?? []);
+    $res = update_state(function (&$state) use ($ids) {
+        $moved = [];
+        $now = time();
+        foreach ($ids as $id) {
+            if (!isset($state['files'][$id])) continue;
+            $src = __DIR__ . '/uploads/' . $id;
+            if (is_file($src)) {
+                @rename($src, __DIR__ . '/trash/' . $id);
+                // Trash clock starts at delete time, so auto-delete gives
+                // trashed files a fresh window instead of using upload time.
+                @touch(__DIR__ . '/trash/' . $id, $now);
+            }
+            @unlink(__DIR__ . '/thumbs/' . $id . '.jpg');
+            @unlink(display_path($id)); // JPEG preview copy for HEIC originals
+            $entry = $state['files'][$id];
+            $entry['deleted_at'] = $now;
+            $state['trash'][$id] = $entry;
+            unset($state['files'][$id]);
+            $moved[] = $id;
+        }
+        return ['deleted' => $moved, 'remaining' => count($state['files'])];
+    });
+    json_out($res);
+}
+
+if ($action === 'clear' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    // Soft clear: everything goes to trash (fresh 7-day clock), nothing is
+    // permanently deleted — same as deleting each photo by hand.
+    $moved = update_state(function (&$state) {
+        $now = time();
+        $ids = array_keys($state['files']);
+        foreach ($ids as $id) {
+            $src = __DIR__ . '/uploads/' . $id;
+            if (is_file($src)) {
+                @rename($src, __DIR__ . '/trash/' . $id);
+                @touch(__DIR__ . '/trash/' . $id, $now);
+            }
+            @unlink(__DIR__ . '/thumbs/' . $id . '.jpg');
+            @unlink(display_path($id)); // JPEG preview copy for HEIC originals
+            $entry = $state['files'][$id];
+            $entry['deleted_at'] = $now;
+            $state['trash'][$id] = $entry;
+        }
+        $state['files'] = [];
+        return $ids;
+    });
+    json_out(['cleared' => true, 'deleted' => $moved]);
+}
+
+if ($action === 'download') {
+    // Zip of everything still uploaded, with original filenames.
+    $state = load_state();
+    if (!count($state['files'])) {
+        http_response_code(400);
+        json_out(['error' => 'Nothing to download.']);
+    }
+    $tmp = tempnam(sys_get_temp_dir(), 'dedup') . '.zip';
+    $zip = new ZipArchive();
+    if ($zip->open($tmp, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+        http_response_code(500);
+        json_out(['error' => 'Could not create zip.']);
+    }
+    $used = [];
+    foreach ($state['files'] as $id => $f) {
+        $p = __DIR__ . '/uploads/' . $id;
+        if (!is_file($p)) continue;
+        $name = preg_replace('/[\/\\\\\x00-\x1f\x7f]/', '_', basename((string)$f['orig']));
+        if ($name === '' || $name === '.' || $name === '..') $name = $id;
+        $base = $name; $i = 2;
+        while (isset($used[$name])) {
+            $dot = strrpos($base, '.');
+            $name = ($dot !== false ? substr($base, 0, $dot) . ' (' . $i . ')' . substr($base, $dot) : $base . ' (' . $i . ')');
+            $i++;
+        }
+        $used[$name] = true;
+        $zip->addFile($p, $name);
+    }
+    $zip->close();
+    header('Content-Type: application/zip');
+    header('Content-Disposition: attachment; filename="tripkeepers-' . date('Ymd-His') . '.zip"');
+    header('Content-Length: ' . filesize($tmp));
+    readfile($tmp);
+    @unlink($tmp);
+    exit;
+}
+
+// ---- HTML UI ----
+header('Content-Type: text/html; charset=utf-8');
+?>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TripKeepers — Photo Dedup Service</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;max-width:1100px;margin:0 auto;padding:20px;color:#222;background:#fafafa}
+  h1{font-size:24px;margin:0 0 4px}
+  h1 span.tag{font-size:15px;font-weight:400;color:#666;margin-left:6px}
+  .sub{color:#666;margin:0 0 18px}
+  #drop{border:2px dashed #aaa;border-radius:12px;padding:28px;text-align:center;background:#fff;cursor:pointer}
+  #drop.over{border-color:#2563eb;background:#eff6ff}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:14px 0}
+  button{padding:9px 14px;border:1px solid #ccc;border-radius:8px;background:#fff;cursor:pointer}
+  button.primary{background:#2563eb;color:#fff;border-color:#2563eb}
+  button.danger{background:#b91c1c;color:#fff;border-color:#b91c1c}
+  button:disabled{opacity:.5;cursor:default}
+  select,input[type=file]{padding:8px}
+  #status{color:#444;min-height:1.2em}
+  .group{background:#fff;border:1px solid #ddd;border-radius:12px;padding:14px;margin:16px 0}
+  .group h3{margin:0 0 10px;font-size:16px}
+  .grid{display:flex;gap:12px;flex-wrap:wrap}
+  .card{width:220px;border:1px solid #e5e5e5;border-radius:10px;padding:8px;background:#fff;transition:opacity .3s ease,transform .3s ease}
+  .card.deleting{opacity:0;transform:scale(.92) translateY(4px)}
+  .card.keeper{border-color:#16a34a;box-shadow:0 0 0 1px #16a34a}
+  .card img{width:100%;height:150px;object-fit:cover;border-radius:6px;display:block;cursor:pointer}
+  .card .meta{font-size:12px;color:#555;margin-top:6px;line-height:1.5;word-break:break-word}
+  .badge{display:inline-block;font-size:11px;background:#dcfce7;color:#166534;border-radius:999px;padding:2px 8px;margin-top:4px;margin-right:4px}
+  .badge.sharp{background:#dbeafe;color:#1e40af}
+  .badge.exact{background:#fef3c7;color:#92400e}
+  .badge.match{background:#f3f4f6;color:#374151}
+  .badge.del{background:#fee2e2;color:#991b1b}
+  .del-one{padding:6px 10px;font-size:12px}
+  .pickline{font-size:12px;color:#555;display:block;margin-top:6px}
+  .note{font-size:13px;color:#666}
+  #trashdlg{border:none;border-radius:12px;padding:0;max-width:min(96vw,880px);width:100%;background:#fff;color:#222;box-shadow:0 20px 45px rgba(0,0,0,.25)}
+  #trashdlg::backdrop{background:rgba(0,0,0,.6)}
+  #trashdlg .tbody{padding:18px;max-height:82vh;display:flex;flex-direction:column;gap:12px}
+  #trashdlg .ttop{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+  #trashdlg .tlist{overflow-y:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px;padding:4px 0}
+  .tcard{border:1px solid #e5e5e5;border-radius:8px;padding:8px;background:#fafafa;font-size:12px;display:flex;flex-direction:column;gap:6px}
+  .tcard img{width:100%;height:110px;object-fit:cover;border-radius:5px;background:#e5e7eb}
+  .tcard .noimg{width:100%;height:110px;border-radius:5px;background:#e5e7eb;display:flex;align-items:center;justify-content:center;color:#666;font-weight:600}
+  #viewer{border:none;border-radius:12px;padding:0;max-width:min(96vw,1080px);width:100%;background:#111;color:#eee}
+  #viewer::backdrop{background:rgba(0,0,0,.8)}
+  #viewer .vbody{padding:14px}
+  #viewer .vtop{display:flex;justify-content:space-between;align-items:center;gap:10px}
+  #viewer .vtop .vcount{font-size:14px;color:#bbb}
+  #viewer .vimgwrap{text-align:center;min-height:200px;max-height:74vh;overflow:auto;display:flex;gap:10px;justify-content:center;align-items:center}
+  #viewer .vpane{flex:1 1 0;min-width:0;display:flex;flex-direction:column;align-items:center}
+  #viewer .vpane-label{font-size:12px;color:#9ca3af;margin-bottom:4px}
+  #viewer img.vimg{max-width:100%;max-height:70vh;object-fit:contain}
+  #viewer img.vimg.zoom{max-width:none;max-height:none}
+  #viewer .vstrip button.marked{opacity:.55;border-color:#dc2626}
+  #viewer .vstrip button.marked.on{opacity:1;border-color:#f87171}
+  #viewer .vmeta{font-size:13px;color:#bbb;margin:10px 0;word-break:break-word}
+  #viewer .vstrip{display:flex;gap:8px;overflow-x:auto;padding:6px 0}
+  #viewer .vstrip button{border:2px solid transparent;border-radius:6px;padding:0;background:none;cursor:pointer;flex:0 0 auto}
+  #viewer .vstrip button.on{border-color:#2563eb}
+  #viewer .vstrip img{width:72px;height:54px;object-fit:cover;border-radius:4px;display:block}
+  #viewer .vbtns{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  #viewer .vbtns button{background:#222;color:#eee;border-color:#555}
+  #viewer .vbtns button.primary{background:#2563eb;border-color:#2563eb}
+  #viewer .vbtns button.danger{background:#b91c1c;border-color:#b91c1c}
+  #viewer .vbtns a{color:#93c5fd;align-self:center}
+  .storage-bar{background:#fff;border:1px solid #e5e5e5;border-radius:10px;padding:10px 14px;margin:0 0 14px;font-size:12.5px;color:#444;display:flex;flex-direction:column;gap:6px}
+  .storage-bar.warn{border-color:#f59e0b;background:#fffbeb}
+  .storage-bar.crit{border-color:#dc2626;background:#fef2f2}
+  .storage-top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+  .storage-track{height:7px;background:#e5e7eb;border-radius:999px;overflow:hidden;display:flex}
+  .storage-seg-up{background:#2563eb;height:100%;transition:width .3s}
+  .storage-seg-tr{background:#94a3b8;height:100%;transition:width .3s}
+  .storage-bar.warn .storage-seg-up{background:#d97706}
+  .storage-bar.crit .storage-seg-up{background:#dc2626}
+  .storage-legend{display:flex;gap:14px;align-items:center;flex-wrap:wrap;color:#666;font-size:12px}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px}
+  .storage-alert{color:#b45309;font-weight:500}
+  .storage-bar.crit .storage-alert{color:#b91c1c}
+  .link-btn{background:none;border:none;padding:0;color:#2563eb;text-decoration:underline;cursor:pointer;font-size:12px}
+</style>
+</head>
+<body>
+<h1>TripKeepers <span class="tag">— Photo Dedup Service</span></h1>
+<p class="sub">Upload ~100 trip photos. Same-shot / near-duplicates get grouped so you can keep the best and delete the rest. Click any photo to preview it full-size — arrow keys or swipe move within its group. Files are deleted to a trash folder on the server, not permanently. Uploads auto-delete after 7 days; trashed files are purged 7 days after you delete them. Download keepers (.zip) saves everything still uploaded, with original filenames.</p>
+
+<div id="storage" class="storage-bar" style="display:none"></div>
+
+<div id="drop">Drop images here, or click to choose<br><span class="note">JPG, PNG, WebP, GIF, HEIC — drop as many as you like, they upload 4 at a time with a live progress bar. HEIC files are kept as-is; a JPEG copy is made for preview and comparison, and downloads always give you the original file.</span>
+<input type="file" id="picker" multiple accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,.heic,.heif" hidden></div>
+
+<div class="row">
+  <label>Algorithm: <select id="algo"><option value="colour" selected>Colour histogram</option><option value="dhash">dHash</option><option value="phash">pHash</option></select></label>
+  <label>Similarity: <select id="threshold"><option value="5">Strict (92%+)</option><option value="8" selected>Normal (87.5%+)</option><option value="12">Loose (81%+)</option><option value="20">Very loose (69%+)</option></select></label>
+  <label><input type="checkbox" id="burst"> Burst: also group photos taken within 30 seconds</label>
+  <button id="regroup">Regroup</button>
+  <button id="del-all-checked" class="primary" style="display:none">Delete all checked</button>
+  <button id="download">Download keepers (.zip)</button>
+  <button id="clear" class="danger">Clear all uploads</button>
+  <?php if (DEDUP_PASSWORD !== '') echo '<a href="?action=logout" style="margin-left:auto">Sign out</a>'; ?>
+</div>
+<p class="note">Colour is the default — it ignores layout, so it can catch same-scene shots with different framing, but it can also match different photos that share a palette — treat Colour groups as review-only. dHash is best for same-shot copies. Burst mode lets photos taken seconds apart group at the loosest bar for the chosen algorithm.</p>
+<p id="status"></p>
+<div id="prog" style="display:none;margin:14px 0">
+  <div style="background:#e5e5e5;border-radius:999px;height:12px;overflow:hidden"><div id="bar" style="width:0%;height:100%;background:#2563eb"></div></div>
+  <div id="progtext" class="note" style="margin-top:6px"></div>
+</div>
+<div id="results"></div>
+
+<dialog id="viewer" aria-label="Photo preview">
+  <div class="vbody">
+    <div class="vtop">
+      <span class="vcount" id="vcount" aria-live="polite"></span>
+      <button id="vclose" aria-label="Close preview">Close ✕</button>
+    </div>
+    <div class="vimgwrap" id="vimgwrap">
+      <div class="vpane" id="vcompare-pane" style="display:none">
+        <div class="vpane-label" id="vcompare-label">Keeper</div>
+        <img class="vimg" id="vcompare-img" src="" alt="">
+      </div>
+      <div class="vpane">
+        <div class="vpane-label" id="vmain-label" style="display:none">Current</div>
+        <img class="vimg" id="vimg" src="" alt="">
+      </div>
+    </div>
+    <div class="vmeta" id="vmeta"></div>
+    <div class="vstrip" id="vstrip"></div>
+    <div class="vbtns">
+      <button id="vprev">← Prev</button>
+      <button id="vnext">Next →</button>
+      <button id="vkeeper" class="primary">Set as keeper (K)</button>
+      <button id="vtoggle">Mark for delete (Space)</button>
+      <button id="vcompare">Compare with keeper (C)</button>
+      <button id="vdel" class="danger">Delete now (X)</button>
+      <a id="vdl" href="#" download>Download this photo</a>
+    </div>
+    <p class="note" style="color:#999;margin:10px 0 0">← → move within group · K set keeper · Space toggle keep/delete · C side-by-side compare · X delete now · Z zoom · Esc close</p>
+  </div>
+</dialog>
+
+<dialog id="trashdlg" aria-label="Trash recovery">
+  <div class="tbody">
+    <div class="ttop">
+      <div>
+        <strong style="font-size:17px">Trash (recoverable for 7 days)</strong>
+        <span class="note" id="trash-sub" style="margin-left:8px"></span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button id="trash-restore-all" class="primary">Restore all</button>
+        <button id="trash-empty-all" class="danger">Empty trash permanently</button>
+        <button id="trash-close">Close ✕</button>
+      </div>
+    </div>
+    <div class="tlist" id="trash-list"></div>
+  </div>
+</dialog>
+
+<script>
+const $ = s => document.querySelector(s);
+let queue = [], uploading = false;
+let lastData = null, lastStable = [];
+let groupOrder = []; // anchor ids in first-seen order; groups keep their
+// number and top-to-bottom order until algo/threshold/burst/Regroup resets it.
+// Remembered in localStorage so the numbering also survives a page reload.
+try { groupOrder = JSON.parse(localStorage.getItem('dedup-group-order') || '[]') || []; } catch(e){ groupOrder = []; }
+function saveGroupOrder(){ try { localStorage.setItem('dedup-group-order', JSON.stringify(groupOrder)); } catch(e){} }
+function resetGroupOrder(){ groupOrder = []; try { localStorage.removeItem('dedup-group-order'); } catch(e){} }
+
+function stableGroups(groups){
+  // A group's anchor is its first member seen; it survives as long as any
+  // original member is still in the group, so deleting a photo never
+  // renumbers or reorders the groups. New groups append at the end.
+  const withAnchor = groups.map(g => {
+    let anchor = g.members.find(id => groupOrder.includes(id));
+    if(!anchor){ anchor = g.members[0]; groupOrder.push(anchor); }
+    return {g, anchor};
+  });
+  withAnchor.sort((a, b) => groupOrder.indexOf(a.anchor) - groupOrder.indexOf(b.anchor));
+  saveGroupOrder();
+  return withAnchor.map(x => x.g);
+}
+
+function fmt(n){
+  if(n >= 1073741824) return (n/1073741824).toFixed(1)+' GB';
+  return n >= 1048576 ? (n/1048576).toFixed(1)+' MB' : Math.round(n/1024)+' KB';
+}
+function renderStorage(st){
+  const el = $('#storage');
+  if(!st || !el) return;
+  const limit = st.app_limit || (2048 * 1048576);
+  const upPct = Math.min(100, (st.uploads_bytes + st.cache_bytes) / limit * 100);
+  const trPct = Math.min(100 - upPct, st.trash_bytes / limit * 100);
+  const totalPct = (st.dedup_bytes / limit) * 100;
+  let srvPct = 0, srvText = '';
+  if(st.server && st.server.limit > 0){
+    srvPct = (st.server.used / st.server.limit) * 100;
+    srvText = 'Server quota: ' + fmt(st.server.used) + ' / ' + fmt(st.server.limit) + ' (' + fmt(st.server.free) + ' free)';
+  }
+  const maxPct = Math.max(totalPct, srvPct);
+  el.classList.remove('warn', 'crit');
+  let alertHtml = '';
+  if(maxPct >= 90){
+    el.classList.add('crit');
+    alertHtml = '<div class="storage-alert">⚠ Storage critically high (' + Math.round(maxPct) + '% used). Download remaining and clear uploads or empty trash soon.</div>';
+  } else if(maxPct >= 75){
+    el.classList.add('warn');
+    alertHtml = '<div class="storage-alert">⚠ High storage usage (' + Math.round(maxPct) + '% of budget). Consider emptying trash or clearing finished batches.</div>';
+  }
+  el.style.display = 'flex';
+  el.innerHTML = '<div class="storage-top">'
+    + '<span><strong>TripKeepers storage:</strong> ' + fmt(st.dedup_bytes) + ' of ' + fmt(limit) + ' budget (' + (totalPct < 1 && st.dedup_bytes > 0 ? '<1' : Math.round(totalPct)) + '%)</span>'
+    + (srvText ? '<span class="note">' + esc(srvText) + '</span>' : '')
+    + '</div>'
+    + '<div class="storage-track">'
+    + '<div class="storage-seg-up" style="width:' + upPct.toFixed(2) + '%" title="Active uploads & previews: ' + fmt(st.uploads_bytes + st.cache_bytes) + '"></div>'
+    + '<div class="storage-seg-tr" style="width:' + trPct.toFixed(2) + '%" title="Trash (7-day recovery): ' + fmt(st.trash_bytes) + '"></div>'
+    + '</div>'
+    + '<div class="storage-legend">'
+    + '<span><i class="dot" style="background:#2563eb"></i>Active uploads: ' + fmt(st.uploads_bytes) + ' (' + st.uploads_count + ' file' + (st.uploads_count===1?'':'s') + ')</span>'
+    + '<span><i class="dot" style="background:#94a3b8"></i>Trash: ' + fmt(st.trash_bytes) + ' (' + st.trash_count + ' file' + (st.trash_count===1?'':'s') + ')'
+    + (st.trash_count > 0 ? ' · <button type="button" class="link-btn" id="view-trash">View / Restore</button> · <button type="button" class="link-btn" id="empty-trash">Empty trash now</button>' : '')
+    + '</span>'
+    + '</div>'
+    + alertHtml;
+  const vbtn = $('#view-trash');
+  if(vbtn) vbtn.addEventListener('click', openTrashModal);
+  const btn = $('#empty-trash');
+  if(btn){
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      btn.textContent = 'Emptying…';
+      const r = await fetch('?action=empty_trash', {method:'POST'});
+      const j = await r.json();
+      renderStorage(j.storage);
+      $('#status').textContent = 'Permanently emptied ' + j.purged + ' file' + (j.purged===1?'':'s') + ' from trash.';
+    });
+  }
+}
+function displayUrl(id){
+  // Preview source: the JPEG display copy for HEIC originals (browsers
+  // can't show HEIC), the original file for everything else. Downloads
+  // always use uploads/<id> — the real file — never this.
+  const m = id.match(/^(.*)\.(heic|heif|hif)$/i);
+  return m ? 'display/' + m[1] + '.jpg' : 'uploads/' + id;
+}
+function esc(s){ return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+function uploadBatch(batch, onprog){
+  // Pack multiple files into a single request to eliminate HTTP round-trip
+  // and state.lock contention overhead while keeping parallel worker throughput.
+  return new Promise((resolve, reject) => {
+    const fd = new FormData();
+    batch.forEach(f => fd.append('files[]', f));
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '?action=upload');
+    xhr.timeout = 600000; // 10 minutes for large photos on slow connections
+    xhr.upload.onprogress = e => { if(e.lengthComputable) onprog(e.loaded, e.total); };
+    xhr.onload = () => {
+      if(xhr.status >= 200 && xhr.status < 300){
+        try { resolve(JSON.parse(xhr.responseText)); }
+        catch(err){ reject(new Error('Bad response from server')); }
+      } else reject(new Error('Upload failed (HTTP ' + xhr.status + ')'));
+    };
+    xhr.onerror = () => reject(new Error('Network error during upload — check your connection and retry'));
+    xhr.ontimeout = () => reject(new Error('Upload timed out after 10 minutes'));
+    xhr.send(fd);
+  });
+}
+async function processAll(onUpdate){
+  for(;;){
+    const r = await fetch('?action=process');
+    const j = await r.json();
+    const done = j.total - j.remaining;
+    const msg = 'Hashing & scoring sharpness… ' + done + ' / ' + j.total + ' done';
+    $('#status').textContent = msg;
+    if(onUpdate) onUpdate(done, j.total, msg);
+    if(!j.remaining || !j.processed) break;
+  }
+}
+const ALGOS = {
+  colour: {thresholds: [[0.95,'Strict (95%+)'],[0.90,'Normal (90%+)'],[0.85,'Loose (85%+)'],[0.80,'Very loose (80%+)']], def: '0.9'},
+  dhash: {thresholds: [[5,'Strict (92%+)'],[8,'Normal (87.5%+)'],[12,'Loose (81%+)'],[20,'Very loose (69%+)']], def: '8'},
+  phash: {thresholds: [[5,'Strict (92%+)'],[8,'Normal (87.5%+)'],[12,'Loose (81%+)'],[20,'Very loose (69%+)']], def: '8'}
+};
+function rebuildThresholds(){
+  const a = ALGOS[$('#algo').value];
+  const sel = $('#threshold');
+  const cur = sel.value;
+  sel.innerHTML = a.thresholds.map(([v,l]) => '<option value="' + v + '">' + l + '</option>').join('');
+  sel.value = a.thresholds.some(([v]) => String(v) === cur) ? cur : a.def;
+}
+async function refreshGroups(){
+  const r = await fetch('?action=groups&algo=' + $('#algo').value + '&threshold=' + $('#threshold').value + '&time_window=' + ($('#burst').checked ? 30 : 0));
+  const j = await r.json();
+  lastData = j;
+  renderStorage(j.storage);
+  render(j);
+  return j;
+}
+async function handleFiles(list){
+  if(!list.length) return;
+  const incomingBytes = list.reduce((s, f) => s + (f.size || 0), 0);
+  if(lastData && lastData.storage){
+    const st = lastData.storage;
+    const avail = Math.max(0, (st.app_limit || 0) - (st.dedup_bytes || 0));
+    if(incomingBytes > avail){
+      $('#status').textContent = '⚠ Warning: Selected files (' + fmt(incomingBytes) + ') exceed remaining TripKeepers storage budget (' + fmt(avail) + ' free). Empty trash or clear old uploads first.';
+      renderStorage(st);
+      $('#storage').classList.add('crit');
+      return;
+    }
+  }
+  queue.push(...list);
+  if(uploading) return;
+  uploading = true;
+  const prog = $('#prog'), bar = $('#bar'), ptxt = $('#progtext');
+  prog.style.display = 'block';
+  bar.style.background = '#2563eb';
+  try {
+    const all = queue.splice(0, queue.length);
+    const totalFiles = all.length;
+    const totalBytes = all.reduce((s,f)=>s+f.size,0);
+    // Group files into chunks of up to 4 files (~10 MB cap per chunk) so 150 photos
+    // take ~38 requests instead of 150 requests, running across 6 parallel workers.
+    const chunks = [];
+    let cur = [], curBytes = 0;
+    for(const f of all){
+      if(cur.length >= 4 || (cur.length > 0 && curBytes + f.size > 10 * 1048576)){
+        chunks.push({files: cur, bytes: curBytes});
+        cur = []; curBytes = 0;
+      }
+      cur.push(f);
+      curBytes += f.size;
+    }
+    if(cur.length) chunks.push({files: cur, bytes: curBytes});
+    const loadedArr = new Array(chunks.length).fill(0);
+    let doneCount = 0, totalAdded = 0;
+    const failed = [], rejected = [];
+    let next = 0;
+    const t0 = performance.now();
+    const updateProg = () => {
+      const done = loadedArr.reduce((a,b)=>a+b,0);
+      const pct = totalBytes ? Math.min(100, Math.round(done/totalBytes*100)) : 0;
+      const elapsed = Math.max(0.1, (performance.now() - t0) / 1000);
+      const speed = done / elapsed;
+      bar.style.width = pct + '%';
+      ptxt.textContent = 'Uploading ' + doneCount + ' of ' + totalFiles + ' files — ' + fmt(done) + ' / ' + fmt(totalBytes) + ' (' + pct + '% · ' + fmt(speed) + '/s)';
+    };
+    async function worker(){
+      while(next < chunks.length){
+        const ci = next++;
+        const ch = chunks[ci];
+        try {
+          const j = await uploadBatch(ch.files, (loaded) => { loadedArr[ci] = Math.min(ch.bytes, loaded); updateProg(); });
+          loadedArr[ci] = ch.bytes;
+          doneCount += ch.files.length;
+          totalAdded += j.added.length;
+          j.rejected.forEach(x => rejected.push(x));
+          updateProg();
+        } catch(err){
+          failed.push(...ch.files);
+          loadedArr[ci] = 0;
+          doneCount += ch.files.length;
+          updateProg();
+        }
+      }
+    }
+    // 6 parallel batch workers saturate upload bandwidth without head-of-line blocking.
+    await Promise.all([worker(), worker(), worker(), worker(), worker(), worker()]);
+    if(failed.length){
+      queue.unshift(...failed);
+      $('#status').textContent = failed.length + ' file(s) failed to upload and are still queued — drop them again to retry.';
+    }
+    rejected.forEach(x => { $('#status').textContent = 'Skipped ' + x.name + ': ' + x.reason; });
+    ptxt.textContent = 'Uploaded ' + totalAdded + ' photos — hashing and making thumbnails…';
+    await processAll((done, tot, msg) => {
+      const pct = tot ? Math.round(done / tot * 100) : 100;
+      bar.style.width = pct + '%';
+      ptxt.textContent = msg + ' (' + pct + '%)';
+    });
+    const j = await refreshGroups();
+    ptxt.textContent = 'Done.';
+    $('#status').textContent = j.groups.length + ' duplicate group' + (j.groups.length===1?'':'s') + ', ' + j.singles + ' single' + (j.singles===1?'':'s') + ' — ' + Object.keys(j.files).length + ' images total.';
+  } catch(err){
+    bar.style.background = '#b91c1c';
+    ptxt.textContent = 'Failed: ' + err.message;
+    $('#status').textContent = 'Failed: ' + err.message + ' — ' + queue.length + ' file(s) still queued. Just drop them again to retry.';
+  } finally {
+    uploading = false;
+    if(queue.length) handleFiles(queue.splice(0, queue.length)); // drain files dropped mid-upload
+  }
+}
+let lastDeletedIds = [];
+function updateBulkDeleteBtn(){
+  const btn = $('#del-all-checked');
+  if(!btn || !lastData) return;
+  const checked = [...document.querySelectorAll('#results .pick:checked')];
+  if(!checked.length){
+    btn.style.display = 'none';
+    return;
+  }
+  let bytes = 0;
+  checked.forEach(c => {
+    const f = lastData.files[c.dataset.id];
+    if(f && f.size) bytes += f.size;
+  });
+  btn.style.display = 'inline-block';
+  btn.textContent = 'Delete all checked (' + checked.length + ' · ' + fmt(bytes) + ')';
+}
+async function restoreFiles(ids){
+  if(!ids || !ids.length) return;
+  $('#status').textContent = 'Restoring ' + ids.length + ' image' + (ids.length===1?'':'s') + '…';
+  await fetch('?action=restore', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({files: ids})});
+  await processAll();
+  await refreshGroups();
+  $('#status').textContent = 'Restored ' + ids.length + ' image' + (ids.length===1?'':'s') + ' from trash.';
+}
+function showUndoStatus(msg, ids){
+  lastDeletedIds = ids || [];
+  const st = $('#status');
+  st.textContent = msg + ' ';
+  if(lastDeletedIds.length){
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'link-btn';
+    b.style.fontWeight = '600';
+    b.textContent = 'Undo (' + lastDeletedIds.length + ')';
+    b.addEventListener('click', () => restoreFiles(lastDeletedIds.splice(0, lastDeletedIds.length)));
+    st.appendChild(b);
+  }
+}
+async function openTrashModal(){
+  const tdlg = $('#trashdlg');
+  const listEl = $('#trash-list');
+  const subEl = $('#trash-sub');
+  listEl.innerHTML = '<p class="note">Loading trash…</p>';
+  if(!tdlg.open) tdlg.showModal();
+  const r = await fetch('?action=trash_list');
+  const j = await r.json();
+  renderStorage(j.storage);
+  if(!j.items || !j.items.length){
+    subEl.textContent = '0 files';
+    listEl.innerHTML = '<p class="note">Trash is empty.</p>';
+    $('#trash-restore-all').disabled = true;
+    $('#trash-empty-all').disabled = true;
+    return;
+  }
+  $('#trash-restore-all').disabled = false;
+  $('#trash-empty-all').disabled = false;
+  $('#trash-restore-all').onclick = async () => {
+    tdlg.close();
+    await restoreFiles(j.items.map(x => x.id));
+  };
+  $('#trash-empty-all').onclick = async () => {
+    const r2 = await fetch('?action=empty_trash', {method:'POST'});
+    const j2 = await r2.json();
+    renderStorage(j2.storage);
+    tdlg.close();
+    $('#status').textContent = 'Permanently emptied ' + j2.purged + ' file' + (j2.purged===1?'':'s') + ' from trash.';
+  };
+  const totalBytes = j.items.reduce((s, x) => s + (x.size || 0), 0);
+  subEl.textContent = j.items.length + ' file' + (j.items.length===1?'':'s') + ' · ' + fmt(totalBytes);
+  listEl.innerHTML = j.items.map(it => {
+    const preview = it.is_heic
+      ? '<div class="noimg">HEIC</div>'
+      : '<img src="trash/' + esc(it.id) + '" alt="' + esc(it.orig) + '" loading="lazy">';
+    const dims = (it.w && it.h) ? (it.w + '×' + it.h + ' · ') : '';
+    return '<div class="tcard">'
+      + preview
+      + '<div style="word-break:break-word;line-height:1.4"><strong>' + esc(it.orig) + '</strong><br><span class="note">' + dims + fmt(it.size) + '</span></div>'
+      + '<button type="button" class="t-restore" data-id="' + esc(it.id) + '" style="margin-top:auto;padding:6px 10px;font-size:12px">Restore</button>'
+      + '</div>';
+  }).join('');
+  listEl.querySelectorAll('.t-restore').forEach(btn => btn.addEventListener('click', async e => {
+    const id = e.target.dataset.id;
+    e.target.disabled = true;
+    e.target.textContent = 'Restoring…';
+    await restoreFiles([id]);
+    if(tdlg.open) openTrashModal();
+  }));
+}
+$('#trash-close').addEventListener('click', () => $('#trashdlg').close());
+
+async function deleteFiles(ids){
+  if(!ids.length) return false;
+  // Soft delete: no popup — the cards fade out, then the files move to trash.
+  const cards = ids.map(id => {
+    const im = document.querySelector('.card img.pv[data-id="' + id + '"]');
+    return im ? im.closest('.card') : null;
+  }).filter(Boolean);
+  cards.forEach(c => c.classList.add('deleting'));
+  await new Promise(r => setTimeout(r, 300));
+  const r = await fetch('?action=delete', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({files: ids})});
+  const j = await r.json();
+  await refreshGroups();
+  showUndoStatus('Moved ' + ids.length + ' image' + (ids.length === 1 ? '' : 's') + ' to trash — recoverable for 7 days.', j.deleted || ids);
+  return true;
+}
+function hammingHexJs(a, b){
+  if(!a || !b || a.length < 16 || b.length < 16) return 64;
+  let n = 0;
+  for(let i = 0; i < 16; i++){
+    let x = parseInt(a[i], 16) ^ parseInt(b[i], 16);
+    while(x){ n += x & 1; x >>= 1; }
+  }
+  return n;
+}
+function histIntersectionJs(a, b){
+  if(!a || !b || a.length < 64 || b.length < 64) return 0;
+  let s = 0, ta = 0;
+  for(let i = 0; i < 64; i++){ s += Math.min(a[i], b[i]); ta += a[i]; }
+  return ta ? s / ta : 0;
+}
+function fmtTaken(ts){
+  if(!ts || ts <= 0) return '';
+  try {
+    const d = new Date(ts * 1000);
+    return d.toLocaleString(undefined, {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit'});
+  } catch(e){ return ''; }
+}
+function matchInfoJs(f, keeper, algo){
+  if(!keeper || f === keeper) return null;
+  if(f.md5 && keeper.md5 && f.md5 === keeper.md5){
+    return {cls:'exact', text:'Exact copy'};
+  }
+  let pct = 0;
+  if(algo === 'colour'){
+    pct = Math.round(histIntersectionJs(f.colour, keeper.colour) * 100);
+  } else {
+    const key = algo === 'phash' ? 'phash' : 'dhash';
+    const dist = hammingHexJs(f[key], keeper[key]);
+    pct = Math.max(0, Math.round((64 - dist) / 64 * 100));
+  }
+  let dtTxt = '';
+  if(f.taken > 0 && keeper.taken > 0){
+    const dt = Math.abs(f.taken - keeper.taken);
+    if(dt === 0) dtTxt = ' · same sec';
+    else if(dt < 60) dtTxt = ' · ' + dt + 's apart';
+    else if(dt < 3600) dtTxt = ' · ' + Math.round(dt/60) + 'm apart';
+  }
+  return {cls:'match', text: pct + '% match' + dtTxt};
+}
+function cardHtml(f, id, isKeeper, isSharpest, withCheckbox, keeperFile, algo){
+  // The image is NOT inside the checkbox label: clicking it opens the
+  // preview instead of toggling the checkbox.
+  let badges = '';
+  if(isKeeper) badges += '<span class="badge">Suggested keeper</span>';
+  if(isSharpest) badges += '<span class="badge sharp" title="Laplacian sharpness score: ' + (f.sharpness || '') + '">Sharpest</span>';
+  if(!isKeeper && keeperFile){
+    const m = matchInfoJs(f, keeperFile, algo);
+    if(m) badges += '<span class="badge ' + m.cls + '">' + esc(m.text) + '</span>';
+  }
+  const takenStr = fmtTaken(f.taken);
+  return '<div class="card' + (isKeeper ? ' keeper' : '') + '">'
+    + '<img class="pv" data-id="' + esc(id) + '" src="thumbs/' + esc(id) + '.jpg" alt="' + esc(f.orig) + '">'
+    + (withCheckbox ? '<label class="pickline"><input type="checkbox" class="pick" data-id="' + esc(id) + '"' + (isKeeper ? '' : ' checked') + '> Delete</label>' : '')
+    + '<div class="meta">' + esc(f.orig) + '<br>' + f.w + '×' + f.h + ' · ' + fmt(f.size)
+    + (takenStr ? '<br><span style="color:#777">🕒 ' + esc(takenStr) + '</span>' : '')
+    + (badges ? '<br>' + badges : '') + '</div>'
+    + '<div class="row" style="margin:8px 0 0"><button class="del-one" data-id="' + esc(id) + '">Delete</button></div></div>';
+}
+function render(j){
+  const box = $('#results');
+  if(!Object.keys(j.files).length){ box.innerHTML = '<p class="note">No images yet.</p>'; lastStable = []; updateBulkDeleteBtn(); return; }
+  const inGroup = {};
+  j.groups.forEach(g => g.members.forEach(m => inGroup[m] = true));
+  const singles = Object.keys(j.files).filter(id => !inGroup[id]);
+  lastStable = stableGroups(j.groups);
+  let html = '';
+  if(!j.groups.length){
+    html += '<p>No near-duplicates found at this threshold. ' + j.singles + ' singles. Try Loose, or upload more.</p>';
+  } else {
+    html += lastStable.map((g, gi) => {
+      const keeperFile = j.files[g.keeper];
+      const cards = g.members.map(id => cardHtml(j.files[id], id, id === g.keeper, id === g.sharpest, true, keeperFile, j.algo)).join('');
+      return '<div class="group" data-gi="' + gi + '"><h3>Group ' + (gi+1) + ' — ' + g.members.length + ' images</h3>'
+        + '<div class="grid">' + cards + '</div>'
+        + '<div class="row"><button class="del-group">Delete checked in this group</button>'
+        + '<span class="note">Checked = delete. Keeper is unchecked by default. Or Delete on any single photo.</span></div></div>';
+    }).join('');
+  }
+  if(singles.length){
+    html += '<div class="group"><h3>Singles — ' + singles.length + ' image' + (singles.length === 1 ? '' : 's') + ' with no near-duplicate</h3>'
+      + '<div class="grid">' + singles.map(id => cardHtml(j.files[id], id, false, false, false, null, j.algo)).join('') + '</div></div>';
+  }
+  box.innerHTML = html;
+  updateBulkDeleteBtn();
+  box.querySelectorAll('.pick').forEach(cb => cb.addEventListener('change', updateBulkDeleteBtn));
+  box.querySelectorAll('.del-group').forEach(btn => btn.addEventListener('click', async e => {
+    const grp = e.target.closest('.group');
+    const ids = [...grp.querySelectorAll('.pick:checked')].map(c => c.dataset.id);
+    await deleteFiles(ids);
+  }));
+  box.querySelectorAll('.del-one').forEach(btn => btn.addEventListener('click', async e => {
+    await deleteFiles([e.target.dataset.id]);
+  }));
+}
+
+// ---- Photo preview (lightbox) ----
+const dlg = $('#viewer');
+let vw = {list: [], idx: 0, gi: -1, compare: false};
+let savedScrollY = 0;
+function lockScroll(){
+  savedScrollY = window.scrollY;
+  document.body.style.position = 'fixed';
+  document.body.style.top = -savedScrollY + 'px';
+  document.body.style.width = '100%';
+}
+function unlockScroll(){
+  document.body.style.position = '';
+  document.body.style.top = '';
+  document.body.style.width = '';
+  window.scrollTo(0, savedScrollY);
+}
+function openViewer(id){
+  if(!lastData) return;
+  const gi = lastStable.findIndex(g => g.members.includes(id));
+  if(gi >= 0){ vw = {list: lastStable[gi].members.slice(), idx: lastStable[gi].members.indexOf(id), gi, compare: vw.compare}; }
+  else { vw = {list: [id], idx: 0, gi: -1, compare: false}; }
+  lockScroll();
+  showViewer();
+  dlg.showModal();
+}
+function closeViewer(){ if(dlg.open) dlg.close(); }
+function isMarkedForDelete(id){
+  const cb = document.querySelector('#results .pick[data-id="' + id + '"]');
+  return cb ? cb.checked : false;
+}
+function showViewer(){
+  const id = vw.list[vw.idx];
+  const f = lastData.files[id];
+  const img = $('#vimg');
+  img.src = displayUrl(id);
+  img.alt = f.orig;
+  img.classList.remove('zoom');
+  const isKeeper = vw.gi >= 0 && id === lastStable[vw.gi].keeper;
+  const isSharpest = vw.gi >= 0 && id === lastStable[vw.gi].sharpest;
+  const marked = isMarkedForDelete(id);
+  const takenStr = fmtTaken(f.taken);
+  let matchBadge = '';
+  if(vw.gi >= 0 && !isKeeper){
+    const kf = lastData.files[lastStable[vw.gi].keeper];
+    const m = matchInfoJs(f, kf, lastData.algo);
+    if(m) matchBadge = ' · <span class="badge ' + m.cls + '">' + esc(m.text) + '</span>';
+  }
+  const statusBadge = vw.gi >= 0
+    ? (marked ? ' · <span class="badge del">Marked for delete</span>' : ' · <span class="badge">Keeping</span>')
+    : '';
+  $('#vcount').textContent = vw.gi >= 0
+    ? 'Group ' + (vw.gi+1) + ' — photo ' + (vw.idx+1) + ' of ' + vw.list.length
+    : 'Single photo';
+  $('#vmeta').innerHTML = esc(f.orig) + ' · ' + f.w + '×' + f.h + ' · ' + fmt(f.size)
+    + (takenStr ? ' · 🕒 ' + esc(takenStr) : '')
+    + (isKeeper ? ' · <span class="badge">Suggested keeper</span>' : '')
+    + (isSharpest ? ' · <span class="badge sharp" title="Laplacian sharpness score: ' + (f.sharpness || '') + '">Sharpest</span>' : '')
+    + matchBadge + statusBadge;
+  $('#vprev').disabled = vw.idx === 0;
+  $('#vnext').disabled = vw.idx === vw.list.length - 1;
+  $('#vkeeper').disabled = vw.gi < 0;
+  const tbtn = $('#vtoggle');
+  if(tbtn){
+    tbtn.disabled = vw.gi < 0;
+    tbtn.textContent = marked ? 'Keep this photo too (Space)' : 'Mark for delete (Space)';
+  }
+  const cbtn = $('#vcompare');
+  const cpane = $('#vcompare-pane');
+  const mlabel = $('#vmain-label');
+  const canCompare = vw.gi >= 0 && !isKeeper;
+  if(cbtn){
+    cbtn.disabled = !canCompare;
+    cbtn.textContent = (vw.compare && canCompare) ? 'Hide keeper compare (C)' : 'Compare with keeper (C)';
+  }
+  if(vw.compare && canCompare){
+    const kid = lastStable[vw.gi].keeper;
+    const kf = lastData.files[kid];
+    cpane.style.display = 'flex';
+    mlabel.style.display = 'block';
+    $('#vcompare-img').src = displayUrl(kid);
+    $('#vcompare-label').textContent = 'Keeper: ' + kf.orig + ' (' + kf.w + '×' + kf.h + ')';
+    mlabel.textContent = 'Current: ' + f.orig + ' (' + f.w + '×' + f.h + ')';
+  } else {
+    cpane.style.display = 'none';
+    mlabel.style.display = 'none';
+  }
+  const dl = $('#vdl');
+  dl.href = 'uploads/' + id;
+  dl.setAttribute('download', f.orig);
+  $('#vstrip').innerHTML = vw.list.map((m, i) =>
+    '<button data-i="' + i + '" class="' + (i === vw.idx ? 'on ' : '') + (isMarkedForDelete(m) ? 'marked' : '') + '" aria-label="Photo ' + (i+1) + '">'
+    + '<img src="thumbs/' + esc(m) + '.jpg" alt=""></button>').join('');
+}
+function toggleMarkCurrent(){
+  if(vw.gi < 0) return;
+  const id = vw.list[vw.idx];
+  const cb = document.querySelector('#results .pick[data-id="' + id + '"]');
+  if(!cb) return;
+  cb.checked = !cb.checked;
+  updateBulkDeleteBtn();
+  showViewer();
+}
+function toggleCompare(){
+  if(vw.gi < 0) return;
+  vw.compare = !vw.compare;
+  showViewer();
+}
+function stepViewer(d){
+  const n = Math.min(vw.list.length - 1, Math.max(0, vw.idx + d));
+  if(n !== vw.idx){ vw.idx = n; showViewer(); }
+}
+function setKeeperCurrent(){
+  if(vw.gi < 0) return;
+  const id = vw.list[vw.idx];
+  lastStable[vw.gi].keeper = id;
+  render(lastData);
+  showViewer();
+  $('#status').textContent = 'Keeper set to ' + lastData.files[id].orig + ' — the rest in this group are checked for delete.';
+}
+async function viewerDelete(){
+  const id = vw.list[vw.idx];
+  const oldList = vw.list.slice();
+  if(!(await deleteFiles([id]))) return;
+  if(!dlg.open) return;
+  const still = oldList.filter(x => lastData.files[x]);
+  if(!still.length){ closeViewer(); return; }
+  const gi = lastStable.findIndex(g => g.members.some(m => still.includes(m)));
+  if(gi >= 0){ vw = {list: lastStable[gi].members.slice(), idx: Math.min(vw.idx, lastStable[gi].members.length - 1), gi, compare: vw.compare}; }
+  else { vw = {list: still.slice(0, 1), idx: 0, gi: -1, compare: false}; }
+  showViewer();
+}
+dlg.addEventListener('close', unlockScroll);
+$('#vclose').addEventListener('click', closeViewer);
+$('#vprev').addEventListener('click', () => stepViewer(-1));
+$('#vnext').addEventListener('click', () => stepViewer(1));
+$('#vkeeper').addEventListener('click', setKeeperCurrent);
+$('#vtoggle').addEventListener('click', toggleMarkCurrent);
+$('#vcompare').addEventListener('click', toggleCompare);
+$('#vdel').addEventListener('click', viewerDelete);
+$('#vimg').addEventListener('click', () => $('#vimg').classList.toggle('zoom'));
+$('#vstrip').addEventListener('click', e => {
+  const b = e.target.closest('button[data-i]');
+  if(!b) return;
+  vw.idx = +b.dataset.i;
+  showViewer();
+});
+dlg.addEventListener('keydown', e => {
+  if(e.key === 'ArrowLeft'){ e.preventDefault(); stepViewer(-1); }
+  else if(e.key === 'ArrowRight'){ e.preventDefault(); stepViewer(1); }
+  else if(e.key === 'k' || e.key === 'K'){ setKeeperCurrent(); }
+  else if(e.key === ' '){ e.preventDefault(); toggleMarkCurrent(); }
+  else if(e.key === 'c' || e.key === 'C'){ toggleCompare(); }
+  else if(e.key === 'x' || e.key === 'X' || e.key === 'Delete'){ e.preventDefault(); viewerDelete(); }
+  else if(e.key === 'z' || e.key === 'Z'){ $('#vimg').classList.toggle('zoom'); }
+});
+let touchX = 0, touchY = 0;
+$('#vimgwrap').addEventListener('touchstart', e => { const t = e.touches[0]; touchX = t.clientX; touchY = t.clientY; }, {passive: true});
+$('#vimgwrap').addEventListener('touchend', e => {
+  const t = e.changedTouches[0];
+  const dx = t.clientX - touchX, dy = t.clientY - touchY;
+  if(Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) stepViewer(dx < 0 ? 1 : -1);
+}, {passive: true});
+// Click a photo in the grid to open the preview.
+$('#results').addEventListener('click', e => {
+  const im = e.target.closest('img.pv');
+  if(im) openViewer(im.dataset.id);
+});
+
+$('#drop').addEventListener('click', () => $('#picker').click());
+$('#picker').addEventListener('change', e => { handleFiles([...e.target.files]); e.target.value = ''; });
+['dragover','dragenter'].forEach(ev => $('#drop').addEventListener(ev, e => { e.preventDefault(); $('#drop').classList.add('over'); }));
+['dragleave','drop'].forEach(ev => $('#drop').addEventListener(ev, e => { e.preventDefault(); $('#drop').classList.remove('over'); }));
+$('#drop').addEventListener('drop', e => handleFiles([...e.dataTransfer.files].filter(f => f.type.startsWith('image/') || /\.hei[cf]$/i.test(f.name))));
+$('#regroup').addEventListener('click', () => { resetGroupOrder(); refreshGroups(); });
+$('#del-all-checked').addEventListener('click', async () => {
+  const ids = [...document.querySelectorAll('#results .pick:checked')].map(c => c.dataset.id);
+  await deleteFiles(ids);
+});
+$('#threshold').addEventListener('change', () => { resetGroupOrder(); refreshGroups(); });
+$('#algo').addEventListener('change', () => { resetGroupOrder(); rebuildThresholds(); refreshGroups(); });
+$('#burst').addEventListener('change', () => { resetGroupOrder(); refreshGroups(); });
+$('#download').addEventListener('click', () => {
+  if(!lastData || !lastData.files || !Object.keys(lastData.files).length){
+    $('#status').textContent = 'Nothing to download yet.';
+    return;
+  }
+  $('#status').textContent = 'Preparing & streaming zip download…';
+  window.location.href = '?action=download';
+});
+$('#clear').addEventListener('click', async () => {
+  // Soft clear, no popup: the grid fades out, everything moves to trash.
+  const box = $('#results');
+  box.style.transition = 'opacity .3s ease';
+  box.style.opacity = '0';
+  await new Promise(r => setTimeout(r, 300));
+  const r = await fetch('?action=clear', {method:'POST'});
+  const j = await r.json();
+  resetGroupOrder();
+  await refreshGroups();
+  box.style.opacity = '';
+  showUndoStatus('Cleared — everything moved to trash, recoverable for 7 days.', j.deleted || []);
+});
+rebuildThresholds();
+processAll().then(refreshGroups);
+</script>
+</body>
+</html>
