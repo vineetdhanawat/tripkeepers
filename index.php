@@ -82,12 +82,32 @@ function is_heic_id($id) {
     $e = strtolower(pathinfo((string)$id, PATHINFO_EXTENSION));
     return in_array($e, ['heic', 'heif', 'hif'], true);
 }
+function display_copy_path($id) {
+    // Fast 1600px JPEG preview path in display/ (used for HEIC and large >500KB/1600px images).
+    return __DIR__ . '/display/' . pathinfo((string)$id, PATHINFO_FILENAME) . '.jpg';
+}
 function display_path($id) {
-    // JPEG copy for HEIC files (browsers can't show HEIC, GD can't read it);
-    // the original file itself for everything else.
+    // Hash/thumbnail source: JPEG copy for HEIC originals, original file for everything else.
     return is_heic_id($id)
-        ? __DIR__ . '/display/' . pathinfo($id, PATHINFO_FILENAME) . '.jpg'
+        ? display_copy_path($id)
         : __DIR__ . '/uploads/' . $id;
+}
+function make_gd_preview($img, $dst) {
+    // Save a crisp 1600px max-side JPEG (quality 82) for instant lightbox browsing
+    // while keeping the untouched original in uploads/ for downloads.
+    $w = imagesx($img); $h = imagesy($img);
+    $max = 1600;
+    if ($w > $max || $h > $max) {
+        if ($w >= $h) { $pw = $max; $ph = (int)round($h * $max / max(1, $w)); }
+        else { $ph = $max; $pw = (int)round($w * $max / max(1, $h)); }
+    } else {
+        $pw = $w; $ph = $h;
+    }
+    $p = imagecreatetruecolor($pw, $ph);
+    imagecopyresampled($p, $img, 0, 0, 0, 0, $pw, $ph, $w, $h);
+    $ok = @imagejpeg($p, $dst, 82);
+    imagedestroy($p);
+    return $ok && is_file($dst);
 }
 function make_display_copy($orig, $dst, &$meta = null) {
     // JPEG preview/hash source for a HEIC original. Returns bool.
@@ -142,7 +162,7 @@ function purge_expired() {
                 if ($mtime && $mtime < $cutoff) {
                     @unlink($p);
                     @unlink(__DIR__ . '/thumbs/' . $id . '.jpg');
-                    @unlink(display_path($id));
+                    @unlink(display_copy_path($id));
                     unset($s['files'][$id]);
                 }
             }
@@ -154,7 +174,7 @@ function purge_expired() {
         if (is_file($p) && !isset($state['files'][basename($p)]) && filemtime($p) < $cutoff) {
             @unlink($p);
             @unlink(__DIR__ . '/thumbs/' . basename($p) . '.jpg');
-            @unlink(display_path(basename($p)));
+            @unlink(display_copy_path(basename($p)));
         }
     }
     // Orphan display copies whose original is gone (only clean up if older than 60s to avoid racing active uploads).
@@ -576,6 +596,7 @@ if ($action === 'process') {
         // on heavy HEIC batches!
         if ($done >= PROCESS_BATCH || ($done > 0 && (microtime(true) - $t_start) >= 8.0)) break;
         $thumb = __DIR__ . '/thumbs/' . $id . '.jpg';
+        $disp = display_copy_path($id);
         $need_dhash = empty($f['dhash']);
         $need_phash = empty($f['phash']);
         $need_colour = empty($f['colour']);
@@ -583,13 +604,15 @@ if ($action === 'process') {
         // taken === null means unchecked; taken === 0 means checked & no EXIF date
         $need_taken = !array_key_exists('taken', $f) || $f['taken'] === null;
         $need_thumb = !is_file($thumb);
-        if (!$need_dhash && !$need_phash && !$need_colour && !$need_sharp && !$need_taken && !$need_thumb) continue;
+        $is_heic = is_heic_id($id);
+        $want_preview = $is_heic || (($f['size'] ?? 0) > 450000) || (($f['w'] ?? 0) > 1600) || (($f['h'] ?? 0) > 1600);
+        $need_preview = $want_preview && !is_file($disp);
+        if (!$need_dhash && !$need_phash && !$need_colour && !$need_sharp && !$need_taken && !$need_thumb && !$need_preview) continue;
         $p = __DIR__ . '/uploads/' . $id;
         if (!is_file($p)) { $missing[] = $id; continue; }
         // Hash/thumbnail source: the JPEG display copy for HEIC originals
         // (GD can't read HEIC), the original file for everything else.
         $src = display_path($id);
-        $is_heic = ($src !== $p);
         if ($is_heic) {
             if (!is_file($src)) {
                 $hmeta = [];
@@ -610,34 +633,42 @@ if ($action === 'process') {
                 $f['taken'] = exif_taken($src);
                 $need_taken = false;
             }
+            $need_preview = false; // HEIC already wrote display/
         }
-        if ($need_dhash || $need_phash || $need_colour || $need_sharp || $need_thumb || empty($f['w']) || empty($f['h'])) {
-            // Decode and orient the image ONCE, create the ~400px thumbnail ONCE,
-            // and compute all hashes/sharpness from the 400px thumbnail instead
-            // of resampling the full 12MP image 5 separate times!
+        if ($need_dhash || $need_phash || $need_colour || $need_sharp || $need_thumb || $need_preview || empty($f['w']) || empty($f['h'])) {
+            // Decode and orient the image ONCE, create the ~1600px lightbox preview (if large)
+            // and the ~400px thumbnail ONCE, and compute all hashes/sharpness from the 400px image.
             $img = load_image_fixed($src);
             if ($img) {
                 if (!$is_heic || empty($f['w']) || empty($f['h'])) {
                     $f['w'] = imagesx($img);
                     $f['h'] = imagesy($img);
                 }
+                if ($need_preview) {
+                    make_gd_preview($img, $disp);
+                }
                 if ($need_thumb) {
                     $t = make_thumb_from_gd($img, $thumb);
-                } else {
+                } elseif ($need_dhash || $need_phash || $need_colour || $need_sharp) {
                     $w = imagesx($img); $h = imagesy($img);
                     $tw = min(400, $w); $th = (int)round($h * $tw / max(1, $w));
                     $t = imagecreatetruecolor($tw, $th);
                     imagecopyresampled($t, $img, 0, 0, 0, 0, $tw, $th, $w, $h);
+                } else {
+                    $t = null;
                 }
-                imagedestroy($img); // Free full 12MP bitmap immediately
-                if ($need_dhash) $f['dhash'] = dhash_from_gd($t);
-                if ($need_phash) $f['phash'] = phash_from_gd($t);
-                if ($need_colour) $f['colour'] = colour_from_gd($t);
-                if ($need_sharp) $f['sharpness'] = sharpness_from_gd($t);
-                imagedestroy($t);
+                imagedestroy($img); // Free full bitmap immediately
+                if ($t) {
+                    if ($need_dhash) $f['dhash'] = dhash_from_gd($t);
+                    if ($need_phash) $f['phash'] = phash_from_gd($t);
+                    if ($need_colour) $f['colour'] = colour_from_gd($t);
+                    if ($need_sharp) $f['sharpness'] = sharpness_from_gd($t);
+                    imagedestroy($t);
+                }
             }
         }
         if ($need_taken) $f['taken'] = exif_taken($src);
+        $f['preview'] = is_file($disp) ? ('display/' . basename($disp)) : null;
         $updates[$id] = $f;
         $done++;
     }
@@ -651,7 +682,9 @@ if ($action === 'process') {
         $rem = 0;
         foreach ($s['files'] as $id => $f) {
             $need_taken = !array_key_exists('taken', $f) || $f['taken'] === null;
-            if (empty($f['dhash']) || empty($f['phash']) || empty($f['colour']) || empty($f['sharpness']) || $need_taken || !is_file(__DIR__ . '/thumbs/' . $id . '.jpg')) $rem++;
+            $want_prev = is_heic_id($id) || (($f['size'] ?? 0) > 450000) || (($f['w'] ?? 0) > 1600) || (($f['h'] ?? 0) > 1600);
+            $need_prev = $want_prev && !is_file(display_copy_path($id));
+            if (empty($f['dhash']) || empty($f['phash']) || empty($f['colour']) || empty($f['sharpness']) || $need_taken || !is_file(__DIR__ . '/thumbs/' . $id . '.jpg') || $need_prev) $rem++;
         }
         return ['remaining' => $rem, 'total' => count($s['files'])];
     });
@@ -773,7 +806,7 @@ if ($action === 'delete' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                 @touch(__DIR__ . '/trash/' . $id, $now);
             }
             @unlink(__DIR__ . '/thumbs/' . $id . '.jpg');
-            @unlink(display_path($id)); // JPEG preview copy for HEIC originals
+            @unlink(display_copy_path($id)); // Compressed JPEG preview copy
             $entry = $state['files'][$id];
             $entry['deleted_at'] = $now;
             $state['trash'][$id] = $entry;
@@ -799,7 +832,7 @@ if ($action === 'clear' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                 @touch(__DIR__ . '/trash/' . $id, $now);
             }
             @unlink(__DIR__ . '/thumbs/' . $id . '.jpg');
-            @unlink(display_path($id)); // JPEG preview copy for HEIC originals
+            @unlink(display_copy_path($id)); // Compressed JPEG preview copy
             $entry = $state['files'][$id];
             $entry['deleted_at'] = $now;
             $state['trash'][$id] = $entry;
@@ -1093,9 +1126,10 @@ function renderStorage(st){
   }
 }
 function displayUrl(id){
-  // Preview source: the JPEG display copy for HEIC originals (browsers
-  // can't show HEIC), the original file for everything else. Downloads
-  // always use uploads/<id> — the real file — never this.
+  // Fast 1600px JPEG preview in display/ when available (HEIC or large >450KB photos);
+  // original file otherwise. Downloads always use uploads/<id>.
+  const f = lastData && lastData.files ? lastData.files[id] : null;
+  if(f && f.preview) return f.preview;
   const m = id.match(/^(.*)\.(heic|heif|hif)$/i);
   return m ? 'display/' + m[1] + '.jpg' : 'uploads/' + id;
 }
@@ -1558,13 +1592,49 @@ function stepGroup(d){
   vw = {list: sec.list, idx: 0, gi: sec.gi, compare: sec.gi >= 0 ? vw.compare : false};
   showViewer();
 }
+const _preloadCache = new Set();
+function preloadUrl(url){
+  if(!url || _preloadCache.has(url)) return;
+  _preloadCache.add(url);
+  const im = new Image();
+  im.src = url;
+}
+function preloadNeighbors(){
+  // Silently preload adjacent photos (+1, +2, -1) and the group keeper so
+  // stepping through the lightbox feels instantaneous.
+  const indices = [vw.idx + 1, vw.idx + 2, vw.idx - 1];
+  for(const i of indices){
+    if(i >= 0 && i < vw.list.length) preloadUrl(displayUrl(vw.list[i]));
+  }
+  if(vw.gi >= 0 && lastStable[vw.gi]) preloadUrl(displayUrl(lastStable[vw.gi].keeper));
+}
+let _vloadToken = 0;
+function loadViewerImg(imgEl, id, altText){
+  const target = displayUrl(id);
+  const thumb = 'thumbs/' + id + '.jpg';
+  imgEl.alt = altText;
+  if(_preloadCache.has(target)){
+    imgEl.src = target;
+    return;
+  }
+  // Show cached thumbnail immediately so there is zero blank flash,
+  // then swap cleanly to the 1600px preview once loaded.
+  const tok = ++_vloadToken;
+  imgEl.src = thumb;
+  const hi = new Image();
+  hi.onload = () => {
+    _preloadCache.add(target);
+    if(tok === _vloadToken) imgEl.src = target;
+  };
+  hi.src = target;
+}
 function showViewer(){
   const id = vw.list[vw.idx];
   const f = lastData.files[id];
   const img = $('#vimg');
-  img.src = displayUrl(id);
-  img.alt = f.orig;
   img.classList.remove('zoom');
+  loadViewerImg(img, id, f.orig);
+  preloadNeighbors();
   const isDupGroup = vw.gi >= 0 && lastStable[vw.gi];
   const isSingles = vw.gi === -2;
   const isKeeper = isDupGroup && id === lastStable[vw.gi].keeper;
