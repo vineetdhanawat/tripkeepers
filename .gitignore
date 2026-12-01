@@ -6,11 +6,12 @@
 .env
 .env.*
 
-# Runtime uploaded photos, thumbnails, display copies, trash & state
+# Runtime uploaded photos, thumbnails, display copies, trash, exports & state
 uploads/
 thumbs/
 display/
 trash/
+exports/
 data/
 
 # OS & editor files

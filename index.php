@@ -8,7 +8,7 @@ define('AUTO_DELETE_DAYS', 7);
 define('DEDUP_STORAGE_LIMIT_MB', 2048);
 
 $BASE = __DIR__;
-foreach (['uploads', 'thumbs', 'trash', 'data', 'display'] as $d) {
+foreach (['uploads', 'thumbs', 'trash', 'data', 'display', 'exports'] as $d) {
     if (!is_dir("$BASE/$d")) @mkdir("$BASE/$d", 0755, true);
 }
 session_start();
@@ -200,6 +200,11 @@ function purge_expired() {
         update_state(function (&$s) use ($purged_trash) {
             foreach ($purged_trash as $id) unset($s['trash'][$id]);
         });
+    }
+    // Exports: remove temporary download zip archives older than 1 hour.
+    $exp_cutoff = time() - 3600;
+    foreach (glob(__DIR__ . '/exports/*.zip') ?: [] as $z) {
+        if (is_file($z) && filemtime($z) < $exp_cutoff) @unlink($z);
     }
 }
 function json_out($d) {
@@ -859,10 +864,9 @@ if ($action === 'clear' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
 }
 
 if ($action === 'download') {
-    // Stream a standard STORE (uncompressed) ZIP directly to the browser on the fly:
-    // - Starts downloading in <0.1s (no 45-60s DEFLATE CPU stall, no 504 timeout)
-    // - Uses 0 MB of server /tmp disk space
-    // - JPEGs/HEICs are already compressed, so STORE is ~10x faster with <0.5% size difference.
+    // Build a standard STORE (uncompressed) ZIP into exports/ and serve it as a static
+    // file via HTTP redirect so the web server handles Content-Length, HTTP Range/Resume,
+    // and multi-minute 500MB+ downloads with zero PHP execution timeout or mid-stream truncation.
     $state = load_state();
     if (!count($state['files'])) {
         http_response_code(400);
@@ -870,6 +874,7 @@ if ($action === 'download') {
     }
     $entries = [];
     $used = [];
+    $sig_parts = [];
     foreach ($state['files'] as $id => $f) {
         $p = __DIR__ . '/uploads/' . $id;
         if (!is_file($p)) continue;
@@ -888,62 +893,75 @@ if ($action === 'download') {
         $dostime = (($dt['hours'] & 0x1f) << 11) | (($dt['minutes'] & 0x3f) << 5) | (($dt['seconds'] >> 1) & 0x1f);
         $dosdate = ((max(1980, $dt['year']) - 1980) << 9) | (($dt['mon'] & 0x0f) << 5) | ($dt['mday'] & 0x1f);
         $entries[] = ['path' => $p, 'name' => $name, 'size' => $size, 'dostime' => $dostime, 'dosdate' => $dosdate];
+        $sig_parts[] = $id . ':' . $size . ':' . $name;
     }
     if (!$entries) {
         http_response_code(400);
         json_out(['error' => 'Nothing to download.']);
     }
-    @set_time_limit(0);
-    while (ob_get_level()) @ob_end_clean();
-    header('Content-Type: application/zip');
-    header('Content-Disposition: attachment; filename="tripkeepers-' . date('Ymd-His') . '.zip"');
-    header('X-Accel-Buffering: no');
-    header('Cache-Control: no-store');
+    sort($sig_parts);
+    $sig = substr(md5(implode('|', $sig_parts)), 0, 12);
+    $zip_name = 'tripkeepers-' . $sig . '.zip';
+    $zip_path = __DIR__ . '/exports/' . $zip_name;
 
-    $cd = '';
-    $offset = 0;
-    $count = 0;
-    foreach ($entries as $e) {
-        $fp = @fopen($e['path'], 'rb');
-        if (!$fp) continue;
-        // Data descriptor flag (bit 3 = 0x0008) + UTF-8 filename flag (bit 11 = 0x0800)
-        // lets us stream file bytes immediately and append CRC32 right after.
-        $flags = 0x0808;
-        $nlen = strlen($e['name']);
-        $lhdr = pack('VvvvvvVVVvv',
-            0x04034b50, 20, $flags, 0, $e['dostime'], $e['dosdate'],
-            0, 0, 0, $nlen, 0
-        ) . $e['name'];
-        echo $lhdr;
-        $ctx = hash_init('crc32b');
-        $written = 0;
-        while (!feof($fp)) {
-            $buf = fread($fp, 262144);
-            if ($buf === false || $buf === '') break;
-            hash_update($ctx, $buf);
-            echo $buf;
-            $written += strlen($buf);
-            if (connection_aborted()) { fclose($fp); exit; }
-        }
-        fclose($fp);
-        $crc = hexdec(hash_final($ctx));
-        // Data descriptor (signature + crc32 + compressed size + uncompressed size)
-        $dd = pack('VVVV', 0x08074b50, $crc, $written, $written);
-        echo $dd;
-        flush();
-
-        $cd .= pack('VvvvvvvVVVvvvvvVV',
-            0x02014b50, 20, 20, $flags, 0, $e['dostime'], $e['dosdate'],
-            $crc, $written, $written, $nlen, 0, 0, 0, 0, 32, $offset
-        ) . $e['name'];
-        $offset += strlen($lhdr) + $written + strlen($dd);
-        $count++;
+    // Clean up stale export zips before building a new one.
+    foreach (glob(__DIR__ . '/exports/*.zip') ?: [] as $old) {
+        if (basename($old) !== $zip_name) @unlink($old);
     }
-    // End of Central Directory record
-    echo $cd . pack('VvvvvVVv',
-        0x06054b50, 0, 0, $count, $count, strlen($cd), $offset, 0
-    );
-    flush();
+
+    if (!is_file($zip_path)) {
+        @set_time_limit(180);
+        $tmp_path = $zip_path . '.part';
+        $out = @fopen($tmp_path, 'wb');
+        if (!$out) {
+            http_response_code(500);
+            json_out(['error' => 'Could not create export archive.']);
+        }
+        $cd = '';
+        $offset = 0;
+        $count = 0;
+        foreach ($entries as $e) {
+            $fp = @fopen($e['path'], 'rb');
+            if (!$fp) continue;
+            $flags = 0x0808; // Data descriptor + UTF-8 filename
+            $nlen = strlen($e['name']);
+            $lhdr = pack('VvvvvvVVVvv',
+                0x04034b50, 20, $flags, 0, $e['dostime'], $e['dosdate'],
+                0, 0, 0, $nlen, 0
+            ) . $e['name'];
+            fwrite($out, $lhdr);
+            $ctx = hash_init('crc32b');
+            $written = 0;
+            while (!feof($fp)) {
+                $buf = fread($fp, 524288);
+                if ($buf === false || $buf === '') break;
+                hash_update($ctx, $buf);
+                fwrite($out, $buf);
+                $written += strlen($buf);
+            }
+            fclose($fp);
+            $crc = hexdec(hash_final($ctx));
+            $dd = pack('VVVV', 0x08074b50, $crc, $written, $written);
+            fwrite($out, $dd);
+
+            $cd .= pack('VvvvvvvVVVvvvvvVV',
+                0x02014b50, 20, 20, $flags, 0, $e['dostime'], $e['dosdate'],
+                $crc, $written, $written, $nlen, 0, 0, 0, 0, 32, $offset
+            ) . $e['name'];
+            $offset += strlen($lhdr) + $written + strlen($dd);
+            $count++;
+        }
+        fwrite($out, $cd . pack('VvvvvVVv',
+            0x06054b50, 0, 0, $count, $count, strlen($cd), $offset, 0
+        ));
+        fclose($out);
+        @rename($tmp_path, $zip_path);
+    }
+
+    if (($_GET['mode'] ?? '') === 'prepare') {
+        json_out(['url' => 'exports/' . $zip_name, 'name' => 'tripkeepers-' . date('Ymd-His') . '.zip', 'size' => (int)@filesize($zip_path)]);
+    }
+    header('Location: exports/' . $zip_name, true, 302);
     exit;
 }
 
@@ -2021,13 +2039,31 @@ $('#del-all-checked').addEventListener('click', async () => {
 $('#threshold').addEventListener('change', () => { resetGroupOrder(); refreshGroups(); });
 $('#algo').addEventListener('change', () => { resetGroupOrder(); rebuildThresholds(); refreshGroups(); });
 $('#burst').addEventListener('change', () => { resetGroupOrder(); refreshGroups(); });
-$('#download').addEventListener('click', () => {
+$('#download').addEventListener('click', async () => {
   if(!lastData || !lastData.files || !Object.keys(lastData.files).length){
     $('#status').textContent = 'Nothing to download yet.';
     return;
   }
-  $('#status').textContent = 'Preparing & streaming zip download…';
-  window.location.href = '?action=download';
+  const btn = $('#download');
+  btn.disabled = true;
+  $('#status').textContent = 'Building zip archive on server (fast uncompressed STORE mode)…';
+  try {
+    const r = await fetch('?action=download&mode=prepare');
+    const j = await r.json();
+    if(!r.ok || !j.url){
+      $('#status').textContent = j.error || 'Could not build zip archive.';
+      return;
+    }
+    const a = document.createElement('a');
+    a.href = j.url;
+    a.setAttribute('download', j.name || 'tripkeepers.zip');
+    document.body.appendChild(a); a.click(); a.remove();
+    $('#status').textContent = 'Download started (' + fmt(j.size) + ') — resumable static zip with full progress.';
+  } catch(err){
+    $('#status').textContent = 'Download failed: ' + err.message;
+  } finally {
+    btn.disabled = false;
+  }
 });
 $('#clear').addEventListener('click', async () => {
   // Soft clear, no popup: the grid fades out, everything moves to trash.
