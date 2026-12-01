@@ -94,7 +94,7 @@ function display_path($id) {
 }
 function make_gd_preview($img, $dst) {
     // Save a crisp 1600px max-side JPEG (quality 82) for instant lightbox browsing
-    // while keeping the untouched original in uploads/ for downloads.
+    // and return the 1600px GD resource so the 400px thumb can downsample from it (~10x faster).
     $w = imagesx($img); $h = imagesy($img);
     $max = 1600;
     if ($w > $max || $h > $max) {
@@ -105,20 +105,24 @@ function make_gd_preview($img, $dst) {
     }
     $p = imagecreatetruecolor($pw, $ph);
     imagecopyresampled($p, $img, 0, 0, 0, 0, $pw, $ph, $w, $h);
-    $ok = @imagejpeg($p, $dst, 82);
-    imagedestroy($p);
-    return $ok && is_file($dst);
+    @imagejpeg($p, $dst, 82);
+    return $p;
 }
-function make_display_copy($orig, $dst, &$meta = null) {
-    // JPEG preview/hash source for a HEIC original. Returns bool.
-    // Also reads original post-orientation dimensions + EXIF taken time in one Imagick decode.
+function make_heic_outputs($orig, $disp_dst, $thumb_dst, &$meta = null) {
+    // Single Imagick decode for HEIC: reads original dimensions + EXIF taken time,
+    // writes 1600px display/ preview, then shrinks in-memory to 400px thumbs/ JPEG.
     if (!class_exists('Imagick')) return false;
     try {
+        if (defined('Imagick::RESOURCETYPE_THREAD')) {
+            @Imagick::setResourceLimit(Imagick::RESOURCETYPE_THREAD, 1);
+        }
         $im = new Imagick($orig);
-        $im->autoOrient(); // bake rotation into pixels (tag becomes 1)
+        $im->autoOrient();
+        $w = $im->getImageWidth();
+        $h = $im->getImageHeight();
         if ($meta !== null) {
-            $meta['w'] = $im->getImageWidth();
-            $meta['h'] = $im->getImageHeight();
+            $meta['w'] = $w;
+            $meta['h'] = $h;
             $t_found = 0;
             foreach (['exif:DateTimeOriginal', 'exif:DateTimeDigitized', 'exif:DateTime'] as $k) {
                 $v = $im->getImageProperty($k);
@@ -129,18 +133,18 @@ function make_display_copy($orig, $dst, &$meta = null) {
             }
             $meta['taken'] = $t_found;
         }
-        // Cap display copy to 1600px on the longest side: crisp in the lightbox,
-        // ~4-5x smaller on disk, and much faster for GD to decode/thumbnail.
-        $w = $im->getImageWidth();
-        $h = $im->getImageHeight();
-        if ($w > 1600 || $h > 1600) {
-            $im->thumbnailImage(1600, 1600, true);
-        }
         $im->setImageFormat('jpeg');
-        $im->setImageCompressionQuality(85);
-        $ok = $im->writeImage($dst);
+        $im->setImageCompressionQuality(82);
+        if ($disp_dst && !is_file($disp_dst)) {
+            if ($w > 1600 || $h > 1600) $im->thumbnailImage(1600, 1600, true);
+            $im->writeImage($disp_dst);
+        }
+        if ($thumb_dst && !is_file($thumb_dst)) {
+            $im->thumbnailImage(400, 400, true);
+            $im->writeImage($thumb_dst);
+        }
         $im->clear();
-        return $ok && is_file($dst);
+        return (!$disp_dst || is_file($disp_dst)) && (!$thumb_dst || is_file($thumb_dst));
     } catch (Exception $e) { return false; }
 }
 function purge_expired() {
@@ -586,15 +590,18 @@ if ($action === 'upload' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
 
 if ($action === 'process') {
     $state = load_state();
+    $worker = max(0, (int)($_GET['worker'] ?? 0));
+    $workers = max(1, min(6, (int)($_GET['workers'] ?? 1)));
     $done = 0;
     $updates = [];
     $missing = [];
     $t_start = microtime(true);
     foreach ($state['files'] as $id => $f) {
-        // Time-boxed batching: stop after PROCESS_BATCH items OR after 8 seconds
-        // (with at least 1 item done) so APISIX/LiteSpeed never hits a 504 timeout
-        // on heavy HEIC batches!
-        if ($done >= PROCESS_BATCH || ($done > 0 && (microtime(true) - $t_start) >= 8.0)) break;
+        // Time-boxed batching: stop after PROCESS_BATCH items OR after 5 seconds
+        // (with at least 1 item done) so reverse proxies never hit a 504 timeout.
+        if ($done >= PROCESS_BATCH || ($done > 0 && (microtime(true) - $t_start) >= 5.0)) break;
+        // Shard work deterministically across parallel workers so they never collide.
+        if ($workers > 1 && (abs(crc32($id)) % $workers) !== $worker) continue;
         $thumb = __DIR__ . '/thumbs/' . $id . '.jpg';
         $disp = display_copy_path($id);
         $need_dhash = empty($f['dhash']);
@@ -610,13 +617,11 @@ if ($action === 'process') {
         if (!$need_dhash && !$need_phash && !$need_colour && !$need_sharp && !$need_taken && !$need_thumb && !$need_preview) continue;
         $p = __DIR__ . '/uploads/' . $id;
         if (!is_file($p)) { $missing[] = $id; continue; }
-        // Hash/thumbnail source: the JPEG display copy for HEIC originals
-        // (GD can't read HEIC), the original file for everything else.
-        $src = display_path($id);
         if ($is_heic) {
-            if (!is_file($src)) {
+            // Single Imagick decode produces both 1600px display/ preview and 400px thumb.
+            if ($need_preview || $need_thumb || empty($f['w']) || empty($f['h']) || $need_taken) {
                 $hmeta = [];
-                if (!make_display_copy($p, $src, $hmeta)) {
+                if (!make_heic_outputs($p, $disp, $thumb, $hmeta)) {
                     @unlink($p);
                     $missing[] = $id;
                     continue;
@@ -629,35 +634,9 @@ if ($action === 'process') {
                     $f['taken'] = $hmeta['taken'];
                     $need_taken = false;
                 }
-            } elseif ($need_taken) {
-                $f['taken'] = exif_taken($src);
-                $need_taken = false;
             }
-            $need_preview = false; // HEIC already wrote display/
-        }
-        if ($need_dhash || $need_phash || $need_colour || $need_sharp || $need_thumb || $need_preview || empty($f['w']) || empty($f['h'])) {
-            // Decode and orient the image ONCE, create the ~1600px lightbox preview (if large)
-            // and the ~400px thumbnail ONCE, and compute all hashes/sharpness from the 400px image.
-            $img = load_image_fixed($src);
-            if ($img) {
-                if (!$is_heic || empty($f['w']) || empty($f['h'])) {
-                    $f['w'] = imagesx($img);
-                    $f['h'] = imagesy($img);
-                }
-                if ($need_preview) {
-                    make_gd_preview($img, $disp);
-                }
-                if ($need_thumb) {
-                    $t = make_thumb_from_gd($img, $thumb);
-                } elseif ($need_dhash || $need_phash || $need_colour || $need_sharp) {
-                    $w = imagesx($img); $h = imagesy($img);
-                    $tw = min(400, $w); $th = (int)round($h * $tw / max(1, $w));
-                    $t = imagecreatetruecolor($tw, $th);
-                    imagecopyresampled($t, $img, 0, 0, 0, 0, $tw, $th, $w, $h);
-                } else {
-                    $t = null;
-                }
-                imagedestroy($img); // Free full bitmap immediately
+            if ($need_dhash || $need_phash || $need_colour || $need_sharp) {
+                $t = @imagecreatefromjpeg($thumb);
                 if ($t) {
                     if ($need_dhash) $f['dhash'] = dhash_from_gd($t);
                     if ($need_phash) $f['phash'] = phash_from_gd($t);
@@ -666,8 +645,44 @@ if ($action === 'process') {
                     imagedestroy($t);
                 }
             }
+        } else {
+            if ($need_dhash || $need_phash || $need_colour || $need_sharp || $need_thumb || $need_preview || empty($f['w']) || empty($f['h'])) {
+                // Single GD decode -> 1600px preview -> 400px thumb -> hashes (hierarchical).
+                $img = load_image_fixed($p);
+                if ($img) {
+                    $f['w'] = imagesx($img);
+                    $f['h'] = imagesy($img);
+                    $src_for_thumb = $img;
+                    $prev_gd = null;
+                    if ($need_preview) {
+                        $prev_gd = make_gd_preview($img, $disp);
+                        imagedestroy($img);
+                        $img = null;
+                        $src_for_thumb = $prev_gd;
+                    }
+                    if ($need_thumb) {
+                        $t = make_thumb_from_gd($src_for_thumb, $thumb);
+                    } elseif ($need_dhash || $need_phash || $need_colour || $need_sharp) {
+                        $sw = imagesx($src_for_thumb); $sh = imagesy($src_for_thumb);
+                        $tw = min(400, $sw); $th = (int)round($sh * $tw / max(1, $sw));
+                        $t = imagecreatetruecolor($tw, $th);
+                        imagecopyresampled($t, $src_for_thumb, 0, 0, 0, 0, $tw, $th, $sw, $sh);
+                    } else {
+                        $t = null;
+                    }
+                    if ($img) imagedestroy($img);
+                    if ($prev_gd) imagedestroy($prev_gd);
+                    if ($t) {
+                        if ($need_dhash) $f['dhash'] = dhash_from_gd($t);
+                        if ($need_phash) $f['phash'] = phash_from_gd($t);
+                        if ($need_colour) $f['colour'] = colour_from_gd($t);
+                        if ($need_sharp) $f['sharpness'] = sharpness_from_gd($t);
+                        imagedestroy($t);
+                    }
+                }
+            }
+            if ($need_taken) $f['taken'] = exif_taken($p);
         }
-        if ($need_taken) $f['taken'] = exif_taken($src);
         $f['preview'] = is_file($disp) ? ('display/' . basename($disp)) : null;
         $updates[$id] = $f;
         $done++;
@@ -1015,6 +1030,16 @@ header('Content-Type: text/html; charset=utf-8');
   .storage-alert{color:#b45309;font-weight:500}
   .storage-bar.crit .storage-alert{color:#b91c1c}
   .link-btn{background:none;border:none;padding:0;color:#2563eb;text-decoration:underline;cursor:pointer;font-size:12px}
+  #prog{background:#fff;border:1px solid #e5e5e5;border-radius:10px;padding:12px 14px;margin:14px 0}
+  .prog-steps{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px;font-size:12.5px}
+  .prog-pills{display:flex;gap:14px;flex-wrap:wrap;align-items:center}
+  .pstep{color:#9ca3af;display:inline-flex;align-items:center;gap:5px;font-weight:500}
+  .pstep.active{color:#2563eb;font-weight:600}
+  .pstep.done{color:#16a34a}
+  .prog-eta{font-weight:600;color:#374151;font-variant-numeric:tabular-nums}
+  .prog-track{position:relative;background:#e5e7eb;border-radius:999px;height:10px;overflow:hidden}
+  #bar{width:0%;height:100%;background:#2563eb;transition:width .25s ease}
+  #prog-split{position:absolute;top:0;bottom:0;width:2px;background:rgba(255,255,255,.85);z-index:2;pointer-events:none}
 </style>
 </head>
 <body>
@@ -1038,9 +1063,20 @@ header('Content-Type: text/html; charset=utf-8');
 </div>
 <p class="note">Colour is the default — it ignores layout, so it can catch same-scene shots with different framing, but it can also match different photos that share a palette — treat Colour groups as review-only. dHash is best for same-shot copies. Burst mode lets photos taken seconds apart group at the loosest bar for the chosen algorithm.</p>
 <p id="status"></p>
-<div id="prog" style="display:none;margin:14px 0">
-  <div style="background:#e5e5e5;border-radius:999px;height:12px;overflow:hidden"><div id="bar" style="width:0%;height:100%;background:#2563eb"></div></div>
-  <div id="progtext" class="note" style="margin-top:6px"></div>
+<div id="prog" style="display:none">
+  <div class="prog-steps">
+    <div class="prog-pills">
+      <span class="pstep" id="ps-up">○ 1. Uploading</span>
+      <span class="pstep" id="ps-proc">○ 2. Previews &amp; Hashing</span>
+      <span class="pstep" id="ps-grp">○ 3. Grouping</span>
+    </div>
+    <span class="prog-eta" id="progeta"></span>
+  </div>
+  <div class="prog-track">
+    <div id="bar"></div>
+    <div id="prog-split" style="left:50%"></div>
+  </div>
+  <div id="progtext" class="note" style="margin-top:7px"></div>
 </div>
 <div id="results"></div>
 
@@ -1178,7 +1214,7 @@ function renderStorage(st){
   }
 }
 function displayUrl(id){
-  // Fast 1600px JPEG preview in display/ when available (HEIC or large >450KB photos);
+  // Direct static 1600px JPEG preview in display/ (pre-generated for HEIC and large >450KB photos);
   // original file otherwise. Downloads always use uploads/<id>.
   const f = lastData && lastData.files ? lastData.files[id] : null;
   if(f && f.preview) return f.preview;
@@ -1209,31 +1245,38 @@ function uploadBatch(batch, onprog){
   });
 }
 async function processAll(onUpdate){
-  let retries = 0;
-  for(;;){
-    const r = await fetch('?action=process');
-    const txt = await r.text();
-    let j;
-    try {
-      j = JSON.parse(txt);
-    } catch(err){
-      if(retries < 5 && (r.status === 502 || r.status === 503 || r.status === 504 || r.status >= 500)){
-        retries++;
-        $('#status').textContent = 'Server busy processing large photos (HTTP ' + r.status + ') — retrying (' + retries + '/5)…';
-        await new Promise(res => setTimeout(res, 1500));
-        continue;
+  // Run 2 parallel sharded workers (1 thread each) to match 2-core shared hosting without LVE thrashing.
+  const workers = 2;
+  let maxDone = 0;
+  async function runWorker(w){
+    let retries = 0;
+    for(;;){
+      const r = await fetch('?action=process&worker=' + w + '&workers=' + workers);
+      const txt = await r.text();
+      let j;
+      try {
+        j = JSON.parse(txt);
+      } catch(err){
+        if(retries < 5 && (r.status === 502 || r.status === 503 || r.status === 504 || r.status >= 500)){
+          retries++;
+          $('#status').textContent = 'Server busy processing large photos (HTTP ' + r.status + ') — retrying (' + retries + '/5)…';
+          await new Promise(res => setTimeout(res, 1500));
+          continue;
+        }
+        throw new Error('Server returned HTTP ' + r.status + ' while processing photos.');
       }
-      throw new Error('Server returned HTTP ' + r.status + ' while processing photos.');
+      retries = 0;
+      const done = Math.max(maxDone, j.total - j.remaining);
+      maxDone = done;
+      if(j.total > 0 && (j.processed > 0 || j.remaining > 0)){
+        const msg = 'Hashing & scoring sharpness… ' + done + ' / ' + j.total + ' done';
+        $('#status').textContent = msg;
+        if(onUpdate) onUpdate(done, j.total, msg);
+      }
+      if(!j.remaining || !j.processed) break;
     }
-    retries = 0;
-    const done = j.total - j.remaining;
-    if(j.total > 0 && (j.processed > 0 || j.remaining > 0)){
-      const msg = 'Hashing & scoring sharpness… ' + done + ' / ' + j.total + ' done';
-      $('#status').textContent = msg;
-      if(onUpdate) onUpdate(done, j.total, msg);
-    }
-    if(!j.remaining || !j.processed) break;
   }
+  await Promise.all([runWorker(0), runWorker(1)]);
 }
 const ALGOS = {
   colour: {thresholds: [[0.95,'Strict (95%+)'],[0.90,'Normal (90%+)'],[0.85,'Loose (85%+)'],[0.80,'Very loose (80%+)']], def: '0.9'},
@@ -1255,6 +1298,45 @@ async function refreshGroups(){
   render(j);
   return j;
 }
+function fmtEta(sec){
+  if(!isFinite(sec) || sec < 0) return '';
+  if(sec < 3) return 'Almost done…';
+  const s = Math.round(sec);
+  if(s < 60) return '~' + s + 's left';
+  const m = Math.floor(s / 60), r = s % 60;
+  return '~' + m + 'm ' + (r < 10 ? '0' : '') + r + 's left';
+}
+function setProgStage(stage, pct, etaText, detailText, splitPct){
+  const prog = $('#prog'), bar = $('#bar'), split = $('#prog-split');
+  prog.style.display = 'block';
+  const p = Math.max(0, Math.min(100, pct));
+  bar.style.width = p.toFixed(1) + '%';
+  if(split && splitPct != null) split.style.left = Math.max(10, Math.min(90, splitPct)) + '%';
+  const sUp = $('#ps-up'), sPr = $('#ps-proc'), sGr = $('#ps-grp');
+  const setS = (el, state, label) => {
+    el.className = 'pstep ' + state;
+    el.textContent = (state === 'done' ? '✓ ' : (state === 'active' ? '● ' : '○ ')) + label;
+  };
+  if(stage === 'upload'){
+    setS(sUp, 'active', '1. Uploading');
+    setS(sPr, '', '2. Previews & Hashing');
+    setS(sGr, '', '3. Grouping');
+  } else if(stage === 'process'){
+    setS(sUp, 'done', '1. Uploaded');
+    setS(sPr, 'active', '2. Previews & Hashing');
+    setS(sGr, '', '3. Grouping');
+  } else if(stage === 'group'){
+    setS(sUp, 'done', '1. Uploaded');
+    setS(sPr, 'done', '2. Previews & Hashing');
+    setS(sGr, 'active', '3. Grouping');
+  } else if(stage === 'done'){
+    setS(sUp, 'done', '1. Uploaded');
+    setS(sPr, 'done', '2. Previews & Hashing');
+    setS(sGr, 'done', '3. Grouped');
+  }
+  $('#progeta').textContent = Math.round(p) + '%' + (etaText ? ' · ' + etaText : '');
+  $('#progtext').textContent = detailText || '';
+}
 async function handleFiles(list){
   if(!list.length) return;
   const incomingBytes = list.reduce((s, f) => s + (f.size || 0), 0);
@@ -1271,19 +1353,28 @@ async function handleFiles(list){
   queue.push(...list);
   if(uploading) return;
   uploading = true;
-  const prog = $('#prog'), bar = $('#bar'), ptxt = $('#progtext');
-  prog.style.display = 'block';
+  const bar = $('#bar');
   bar.style.background = '#2563eb';
   try {
     const all = queue.splice(0, queue.length);
     const totalFiles = all.length;
     const totalBytes = all.reduce((s,f)=>s+f.size,0);
-    // Group files into chunks of up to 4 files (~10 MB cap per chunk) so 150 photos
-    // take ~38 requests instead of 150 requests, running across 6 parallel workers.
+    // Estimate Stage 1 (Upload) vs Stage 2 (Previews & Hashing) time share dynamically
+    // based on file sizes and HEIC vs JPG counts so the single 0->100% bar moves evenly.
+    const heicCount = all.filter(f => /\.(heic|heif|hif)$/i.test(f.name)).length;
+    const otherCount = totalFiles - heicCount;
+    const estUploadSec = Math.max(1, (totalBytes / 1048576) / 2.5);
+    let estProcSec = Math.max(1, heicCount * 1.15 + otherCount * 0.28);
+    const uploadShare = Math.max(0.25, Math.min(0.85, estUploadSec / (estUploadSec + estProcSec)));
+    const procShare = 0.98 - uploadShare; // leave final 2% for Grouping
+    const splitPct = Math.round(uploadShare * 100);
+
+    // Group files into chunks of up to 3 files (~5 MB cap per chunk) for smooth
+    // file count updates and fast parallel throughput across 6 workers.
     const chunks = [];
     let cur = [], curBytes = 0;
     for(const f of all){
-      if(cur.length >= 4 || (cur.length > 0 && curBytes + f.size > 10 * 1048576)){
+      if(cur.length >= 3 || (cur.length > 0 && curBytes + f.size > 5 * 1048576)){
         chunks.push({files: cur, bytes: curBytes});
         cur = []; curBytes = 0;
       }
@@ -1296,14 +1387,25 @@ async function handleFiles(list){
     const failed = [], rejected = [];
     let next = 0;
     const t0 = performance.now();
+    let emaSpeed = 0;
     const updateProg = () => {
       const done = loadedArr.reduce((a,b)=>a+b,0);
-      const pct = totalBytes ? Math.min(100, Math.round(done/totalBytes*100)) : 0;
+      const upFrac = totalBytes ? Math.min(1, done / totalBytes) : 1;
       const elapsed = Math.max(0.1, (performance.now() - t0) / 1000);
-      const speed = done / elapsed;
-      bar.style.width = pct + '%';
-      ptxt.textContent = 'Uploading ' + doneCount + ' of ' + totalFiles + ' files — ' + fmt(done) + ' / ' + fmt(totalBytes) + ' (' + pct + '% · ' + fmt(speed) + '/s)';
+      const instSpeed = done / elapsed;
+      emaSpeed = emaSpeed ? (emaSpeed * 0.75 + instSpeed * 0.25) : instSpeed;
+      const remUploadSec = (elapsed >= 1.5 && emaSpeed > 1024) ? ((totalBytes - done) / emaSpeed) : (estUploadSec * (1 - upFrac));
+      const totalEta = remUploadSec + estProcSec;
+      const overallPct = upFrac * uploadShare * 100;
+      setProgStage(
+        'upload',
+        overallPct,
+        fmtEta(totalEta),
+        'Uploading ' + doneCount + ' / ' + totalFiles + ' files — ' + fmt(done) + ' of ' + fmt(totalBytes) + ' (' + fmt(emaSpeed) + '/s)',
+        splitPct
+      );
     };
+    setProgStage('upload', 0, fmtEta(estUploadSec + estProcSec), 'Starting upload of ' + totalFiles + ' files (' + fmt(totalBytes) + ')…', splitPct);
     async function worker(){
       while(next < chunks.length){
         const ci = next++;
@@ -1330,18 +1432,43 @@ async function handleFiles(list){
       $('#status').textContent = failed.length + ' file(s) failed to upload and are still queued — drop them again to retry.';
     }
     rejected.forEach(x => { $('#status').textContent = 'Skipped ' + x.name + ': ' + x.reason; });
-    ptxt.textContent = 'Uploaded ' + totalAdded + ' photos — hashing and making thumbnails…';
-    await processAll((done, tot, msg) => {
-      const pct = tot ? Math.round(done / tot * 100) : 100;
-      bar.style.width = pct + '%';
-      ptxt.textContent = msg + ' (' + pct + '%)';
+
+    // Stage 2: Previews & Hashing
+    const procStart = performance.now();
+    const prevTotal = lastData && lastData.files ? Object.keys(lastData.files).length : 0;
+    setProgStage('process', uploadShare * 100, fmtEta(estProcSec), 'Building 1600px previews & hashing ' + totalAdded + ' photos…', splitPct);
+    await processAll((done, tot) => {
+      const batchDone = Math.max(0, done - prevTotal);
+      const batchTot = Math.max(1, tot - prevTotal);
+      const procFrac = Math.min(1, batchDone / batchTot);
+      const pElapsed = Math.max(0.5, (performance.now() - procStart) / 1000);
+      let etaSec = estProcSec * (1 - procFrac);
+      let rateTxt = '';
+      if(batchDone >= 2){
+        const rate = batchDone / pElapsed;
+        etaSec = (batchTot - batchDone) / rate;
+        rateTxt = ' · ' + rate.toFixed(1) + ' photos/s';
+      }
+      const overallPct = (uploadShare + procFrac * procShare) * 100;
+      setProgStage(
+        'process',
+        overallPct,
+        fmtEta(etaSec),
+        'Creating previews & scoring sharpness: ' + done + ' / ' + tot + ' photos' + rateTxt,
+        splitPct
+      );
     });
+
+    // Stage 3: Grouping
+    setProgStage('group', 98, 'Almost done…', 'Grouping near-duplicates…', splitPct);
     const j = await refreshGroups();
-    ptxt.textContent = 'Done.';
+    bar.style.background = '#16a34a';
+    setProgStage('done', 100, 'Complete', 'Finished ' + totalAdded + ' photos in ' + Math.max(1, Math.round((performance.now() - t0) / 1000)) + 's.', splitPct);
     $('#status').textContent = j.groups.length + ' duplicate group' + (j.groups.length===1?'':'s') + ', ' + j.singles + ' single' + (j.singles===1?'':'s') + ' — ' + Object.keys(j.files).length + ' images total.';
   } catch(err){
     bar.style.background = '#b91c1c';
-    ptxt.textContent = 'Failed: ' + err.message;
+    $('#progeta').textContent = 'Error';
+    $('#progtext').textContent = 'Failed: ' + err.message;
     $('#status').textContent = 'Failed: ' + err.message + ' — ' + queue.length + ' file(s) still queued. Just drop them again to retry.';
   } finally {
     uploading = false;
@@ -1652,13 +1779,25 @@ function preloadUrl(url){
   im.src = url;
 }
 function preloadNeighbors(){
-  // Silently preload adjacent photos (+1, +2, -1) and the group keeper so
-  // stepping through the lightbox feels instantaneous.
-  const indices = [vw.idx + 1, vw.idx + 2, vw.idx - 1];
-  for(const i of indices){
-    if(i >= 0 && i < vw.list.length) preloadUrl(displayUrl(vw.list[i]));
+  // Preload the entire active duplicate group (up to 12 photos) or adjacent singles (+1..+3, -1),
+  // PLUS the first 2 photos of the next group so pressing ↓ (Next group) is also instant.
+  if(vw.gi >= 0 && vw.list.length <= 12){
+    vw.list.forEach(id => preloadUrl(displayUrl(id)));
+  } else {
+    const indices = [vw.idx + 1, vw.idx + 2, vw.idx + 3, vw.idx - 1];
+    for(const i of indices){
+      if(i >= 0 && i < vw.list.length) preloadUrl(displayUrl(vw.list[i]));
+    }
+    if(vw.gi >= 0 && lastStable[vw.gi]) preloadUrl(displayUrl(lastStable[vw.gi].keeper));
   }
-  if(vw.gi >= 0 && lastStable[vw.gi]) preloadUrl(displayUrl(lastStable[vw.gi].keeper));
+  const secs = getViewerSections();
+  const pos = secs.findIndex(s => s.gi === vw.gi);
+  if(pos >= 0 && pos + 1 < secs.length){
+    secs[pos + 1].list.slice(0, 2).forEach(id => preloadUrl(displayUrl(id)));
+  }
+  if(pos > 0){
+    secs[pos - 1].list.slice(0, 1).forEach(id => preloadUrl(displayUrl(id)));
+  }
 }
 let _vloadToken = 0;
 function loadViewerImg(imgEl, id, altText){
@@ -1858,10 +1997,15 @@ $('#vimgwrap').addEventListener('touchend', e => {
   const dx = t.clientX - touchX, dy = t.clientY - touchY;
   if(Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) stepViewer(dx < 0 ? 1 : -1);
 }, {passive: true});
-// Click a photo in the grid to open the preview.
+// Click a photo in the grid to open the preview; hover starts preloading its 1600px preview.
 $('#results').addEventListener('click', e => {
   const im = e.target.closest('img.pv');
   if(im) openViewer(im.dataset.id);
+});
+$('#results').addEventListener('pointerover', e => {
+  const im = e.target.closest('img.pv');
+  if(!im || !lastData) return;
+  preloadUrl(displayUrl(im.dataset.id));
 });
 
 $('#drop').addEventListener('click', () => $('#picker').click());
