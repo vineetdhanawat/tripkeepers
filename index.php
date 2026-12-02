@@ -24,6 +24,7 @@ if (DEDUP_PASSWORD !== '') {
     if (empty($_SESSION['dedup_auth'])) {
         if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['password'])) {
             if (hash_equals(DEDUP_PASSWORD, (string)$_POST['password'])) {
+                session_regenerate_id(true);
                 $_SESSION['dedup_auth'] = 1;
                 session_write_close();
                 header('Location: ./');
@@ -42,27 +43,37 @@ if (DEDUP_PASSWORD !== '') {
         exit;
     }
 }
+// CSRF token – generate once per session BEFORE closing session write lock.
+if (empty($_SESSION['csrf'])) {
+    $_SESSION['csrf'] = bin2hex(random_bytes(32));
+}
 // Release PHP session lock immediately so parallel uploads don't block each other.
 session_write_close();
 
 function state_path() { return __DIR__ . '/data/state.json'; }
 function state_lock_path() { return __DIR__ . '/data/state.lock'; }
 function load_state() {
+    $lfp = @fopen(state_lock_path(), 'c+');
+    if ($lfp) @flock($lfp, LOCK_SH);
     $p = state_path();
-    if (!is_file($p)) return ['files' => [], 'trash' => []];
-    $fp = @fopen($p, 'rb');
-    if (!$fp) return ['files' => [], 'trash' => []];
-    @flock($fp, LOCK_SH);
-    $raw = stream_get_contents($fp);
-    @flock($fp, LOCK_UN);
-    fclose($fp);
-    $s = json_decode((string)$raw, true);
+    $raw = is_file($p) ? (string)@file_get_contents($p) : '';
+    if ($lfp) { @flock($lfp, LOCK_UN); fclose($lfp); }
+    $s = json_decode($raw, true);
     if (!is_array($s) || !isset($s['files'])) return ['files' => [], 'trash' => []];
     if (!isset($s['trash']) || !is_array($s['trash'])) $s['trash'] = [];
     return $s;
 }
 function save_state($s) {
-    file_put_contents(state_path(), json_encode($s, JSON_PRETTY_PRINT), LOCK_EX);
+    $p = state_path();
+    $tmp = $p . '.' . getmypid() . '.tmp';
+    $json = json_encode($s, JSON_PRETTY_PRINT);
+    if ($json !== false && @file_put_contents($tmp, $json) !== false) {
+        if (!@rename($tmp, $p)) {
+            @unlink($tmp);
+        }
+    } else {
+        @unlink($tmp);
+    }
 }
 function update_state(callable $fn) {
     // Atomic read-modify-write under an exclusive lock file so parallel
@@ -70,13 +81,25 @@ function update_state(callable $fn) {
     $lfp = fopen(state_lock_path(), 'c+');
     if ($lfp) flock($lfp, LOCK_EX);
     $p = state_path();
-    $s = is_file($p) ? json_decode((string)file_get_contents($p), true) : null;
+    $s = is_file($p) ? json_decode((string)@file_get_contents($p), true) : null;
     if (!is_array($s) || !isset($s['files'])) $s = ['files' => [], 'trash' => []];
     if (!isset($s['trash']) || !is_array($s['trash'])) $s['trash'] = [];
     $res = $fn($s);
-    file_put_contents($p, json_encode($s, JSON_PRETTY_PRINT), LOCK_EX);
+    save_state($s);
     if ($lfp) { flock($lfp, LOCK_UN); fclose($lfp); }
     return $res;
+}
+function verify_csrf() {
+    $expected = (string)($_SESSION['csrf'] ?? '');
+    $token = (string)($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ($_POST['csrf'] ?? ''));
+    if ($token === '') {
+        $body = json_decode((string)file_get_contents('php://input'), true);
+        if (is_array($body) && isset($body['csrf'])) $token = (string)$body['csrf'];
+    }
+    if ($expected === '' || !hash_equals($expected, $token)) {
+        http_response_code(403);
+        json_out(['error' => 'Invalid CSRF token']);
+    }
 }
 function is_heic_id($id) {
     $e = strtolower(pathinfo((string)$id, PATHINFO_EXTENSION));
@@ -129,7 +152,7 @@ function make_heic_outputs($orig, $disp_dst, $thumb_dst, &$meta = null) {
                 if (!$v) continue;
                 $s = (string)$v;
                 $t = strtotime(substr($s, 0, 4) . '-' . substr($s, 5, 2) . '-' . substr($s, 8, 2) . substr($s, 10));
-                if ($t) { $t_found = $t; break; }
+                if ($t && $t > 0) { $t_found = $t; break; }
             }
             $meta['taken'] = $t_found;
         }
@@ -374,7 +397,7 @@ function exif_taken($path) {
         if (empty($exif[$k])) continue;
         $s = (string)$exif[$k];
         $t = strtotime(substr($s, 0, 4) . '-' . substr($s, 5, 2) . '-' . substr($s, 8, 2) . substr($s, 10));
-        if ($t) return $t;
+        if ($t && $t > 0) return $t;
     }
     return 0;
 }
@@ -513,7 +536,8 @@ function get_storage_info() {
     [$tr_bytes, $tr_count] = dir_bytes(__DIR__ . '/trash');
     [$th_bytes]            = dir_bytes(__DIR__ . '/thumbs');
     [$di_bytes]            = dir_bytes(__DIR__ . '/display');
-    $dedup_total = $up_bytes + $tr_bytes + $th_bytes + $di_bytes;
+    [$ex_bytes]            = dir_bytes(__DIR__ . '/exports');
+    $dedup_total = $up_bytes + $tr_bytes + $th_bytes + $di_bytes + $ex_bytes;
     $app_limit = (int)DEDUP_STORAGE_LIMIT_MB * 1048576;
     $srv = detect_server_quota();
     // Effective ceiling for /dedup/ is the configured app budget, capped by actual server free space if lower.
@@ -526,7 +550,7 @@ function get_storage_info() {
         'uploads_count' => $up_count,
         'trash_bytes'   => $tr_bytes,
         'trash_count'   => $tr_count,
-        'cache_bytes'   => $th_bytes + $di_bytes,
+        'cache_bytes'   => $th_bytes + $di_bytes + $ex_bytes,
         'dedup_bytes'   => $dedup_total,
         'app_limit'     => $effective_limit,
         'server'        => $srv,
@@ -541,6 +565,7 @@ if ($action === '' || $action === 'groups') {
 $allowed_ext = ['jpg' => 'jpg', 'jpeg' => 'jpg', 'png' => 'png', 'webp' => 'webp', 'gif' => 'gif'];
 
 if ($action === 'upload' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    verify_csrf();
     $added = []; $rejected = []; $new_entries = [];
     $files = $_FILES['files'] ?? null;
     if (!$files || !is_array($files['name'])) json_out(['added' => [], 'rejected' => [['name' => '', 'reason' => 'No files received.']]]);
@@ -654,6 +679,13 @@ if ($action === 'process') {
             if ($need_dhash || $need_phash || $need_colour || $need_sharp || $need_thumb || $need_preview || empty($f['w']) || empty($f['h'])) {
                 // Single GD decode -> 1600px preview -> 400px thumb -> hashes (hierarchical).
                 $img = load_image_fixed($p);
+                if (!$img) {
+                    @unlink($p);
+                    @unlink($thumb);
+                    @unlink($disp);
+                    $missing[] = $id;
+                    continue;
+                }
                 if ($img) {
                     $f['w'] = imagesx($img);
                     $f['h'] = imagesy($img);
@@ -734,6 +766,7 @@ if ($action === 'groups') {
 }
 
 if ($action === 'empty_trash' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    verify_csrf();
     $purged = 0;
     foreach (glob(__DIR__ . '/trash/*') ?: [] as $t) {
         if (is_file($t) && @unlink($t)) $purged++;
@@ -766,6 +799,7 @@ if ($action === 'trash_list') {
 }
 
 if ($action === 'restore' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    verify_csrf();
     $in = json_decode(file_get_contents('php://input'), true) ?: [];
     $ids = (array)($in['files'] ?? []);
     $restored = update_state(function (&$state) use ($ids) {
@@ -811,6 +845,7 @@ if ($action === 'restore' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
 }
 
 if ($action === 'delete' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    verify_csrf();
     $in = json_decode(file_get_contents('php://input'), true) ?: [];
     $ids = (array)($in['files'] ?? []);
     $res = update_state(function (&$state) use ($ids) {
@@ -840,6 +875,7 @@ if ($action === 'delete' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
 }
 
 if ($action === 'clear' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    verify_csrf();
     // Soft clear: everything goes to trash (fresh 7-day clock), nothing is
     // permanently deleted — same as deleting each photo by hand.
     $moved = update_state(function (&$state) {
@@ -904,6 +940,11 @@ if ($action === 'download') {
     $zip_name = 'tripkeepers-' . $sig . '.zip';
     $zip_path = __DIR__ . '/exports/' . $zip_name;
 
+    // Serialize ZIP builds via lock file so concurrent download clicks never
+    // corrupt the same .part file; the second caller immediately reuses the built ZIP.
+    $dl_lock = @fopen(__DIR__ . '/exports/.build.lock', 'c+');
+    if ($dl_lock) @flock($dl_lock, LOCK_EX);
+
     // Clean up stale export zips before building a new one.
     foreach (glob(__DIR__ . '/exports/*.zip') ?: [] as $old) {
         if (basename($old) !== $zip_name) @unlink($old);
@@ -911,15 +952,22 @@ if ($action === 'download') {
 
     if (!is_file($zip_path)) {
         @set_time_limit(180);
-        $tmp_path = $zip_path . '.part';
+        $tmp_path = $zip_path . '.' . getmypid() . '.part';
         $out = @fopen($tmp_path, 'wb');
         if (!$out) {
+            if ($dl_lock) { @flock($dl_lock, LOCK_UN); fclose($dl_lock); }
             http_response_code(500);
             json_out(['error' => 'Could not create export archive.']);
         }
         $cd = '';
         $offset = 0;
         $count = 0;
+        $write_ok = true;
+        $write_all = function ($fp, $data) {
+            $len = strlen($data);
+            $n = @fwrite($fp, $data);
+            return $n !== false && $n === $len;
+        };
         foreach ($entries as $e) {
             $fp = @fopen($e['path'], 'rb');
             if (!$fp) continue;
@@ -929,20 +977,21 @@ if ($action === 'download') {
                 0x04034b50, 20, $flags, 0, $e['dostime'], $e['dosdate'],
                 0, 0, 0, $nlen, 0
             ) . $e['name'];
-            fwrite($out, $lhdr);
+            if (!$write_all($out, $lhdr)) { $write_ok = false; fclose($fp); break; }
             $ctx = hash_init('crc32b');
             $written = 0;
             while (!feof($fp)) {
                 $buf = fread($fp, 524288);
                 if ($buf === false || $buf === '') break;
                 hash_update($ctx, $buf);
-                fwrite($out, $buf);
+                if (!$write_all($out, $buf)) { $write_ok = false; break; }
                 $written += strlen($buf);
             }
             fclose($fp);
+            if (!$write_ok) break;
             $crc = hexdec(hash_final($ctx));
             $dd = pack('VVVV', 0x08074b50, $crc, $written, $written);
-            fwrite($out, $dd);
+            if (!$write_all($out, $dd)) { $write_ok = false; break; }
 
             $cd .= pack('VvvvvvvVVVvvvvvVV',
                 0x02014b50, 20, 20, $flags, 0, $e['dostime'], $e['dosdate'],
@@ -951,12 +1000,21 @@ if ($action === 'download') {
             $offset += strlen($lhdr) + $written + strlen($dd);
             $count++;
         }
-        fwrite($out, $cd . pack('VvvvvVVv',
-            0x06054b50, 0, 0, $count, $count, strlen($cd), $offset, 0
-        ));
+        if ($write_ok) {
+            $eocd = $cd . pack('VvvvvVVv',
+                0x06054b50, 0, 0, $count, $count, strlen($cd), $offset, 0
+            );
+            if (!$write_all($out, $eocd)) $write_ok = false;
+        }
         fclose($out);
-        @rename($tmp_path, $zip_path);
+        if (!$write_ok || !@rename($tmp_path, $zip_path)) {
+            @unlink($tmp_path);
+            if ($dl_lock) { @flock($dl_lock, LOCK_UN); fclose($dl_lock); }
+            http_response_code(500);
+            json_out(['error' => 'Could not finish export archive (server disk may be full).']);
+        }
     }
+    if ($dl_lock) { @flock($dl_lock, LOCK_UN); fclose($dl_lock); }
 
     if (($_GET['mode'] ?? '') === 'prepare') {
         json_out(['url' => 'exports/' . $zip_name, 'name' => 'tripkeepers-' . date('Ymd-His') . '.zip', 'size' => (int)@filesize($zip_path)]);
@@ -973,6 +1031,7 @@ header('Content-Type: text/html; charset=utf-8');
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="csrf-token" content="<?php echo htmlspecialchars($_SESSION['csrf'] ?? ''); ?>">
 <title>TripKeepers — Photo Dedup Service</title>
 <style>
   body{font-family:system-ui,-apple-system,sans-serif;max-width:1100px;margin:0 auto;padding:20px;color:#222;background:#fafafa}
@@ -1152,6 +1211,9 @@ header('Content-Type: text/html; charset=utf-8');
 
 <script>
 const $ = s => document.querySelector(s);
+const CSRF = document.querySelector('meta[name="csrf-token"]')?.content || '';
+
+// Queue & state
 let queue = [], uploading = false;
 let lastData = null, lastStable = [], lastSingles = [];
 let groupOrder = []; // anchor ids in first-seen order; groups keep their
@@ -1224,7 +1286,7 @@ function renderStorage(st){
     btn.addEventListener('click', async () => {
       btn.disabled = true;
       btn.textContent = 'Emptying…';
-      const r = await fetch('?action=empty_trash', {method:'POST'});
+      const r = await fetch('?action=empty_trash', {method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF}});
       const j = await r.json();
       renderStorage(j.storage);
       $('#status').textContent = 'Permanently emptied ' + j.purged + ' file' + (j.purged===1?'':'s') + ' from trash.';
@@ -1247,8 +1309,10 @@ function uploadBatch(batch, onprog){
   return new Promise((resolve, reject) => {
     const fd = new FormData();
     batch.forEach(f => fd.append('files[]', f));
+    fd.append('csrf', CSRF);
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '?action=upload');
+    xhr.setRequestHeader('X-CSRF-Token', CSRF);
     xhr.timeout = 600000; // 10 minutes for large photos on slow connections
     xhr.upload.onprogress = e => { if(e.lengthComputable) onprog(e.loaded, e.total); };
     xhr.onload = () => {
@@ -1428,26 +1492,37 @@ async function handleFiles(list){
       while(next < chunks.length){
         const ci = next++;
         const ch = chunks[ci];
-        try {
-          const j = await uploadBatch(ch.files, (loaded) => { loadedArr[ci] = Math.min(ch.bytes, loaded); updateProg(); });
-          loadedArr[ci] = ch.bytes;
-          doneCount += ch.files.length;
-          totalAdded += j.added.length;
-          j.rejected.forEach(x => rejected.push(x));
-          updateProg();
-        } catch(err){
-          failed.push(...ch.files);
-          loadedArr[ci] = 0;
-          doneCount += ch.files.length;
-          updateProg();
+        let ok = false;
+        for(let attempt = 0; attempt < 3 && !ok; attempt++){
+          try {
+            const j = await uploadBatch(ch.files, (loaded) => { loadedArr[ci] = Math.min(ch.bytes, loaded); updateProg(); });
+            loadedArr[ci] = ch.bytes;
+            doneCount += ch.files.length;
+            totalAdded += j.added.length;
+            j.rejected.forEach(x => rejected.push(x));
+            updateProg();
+            ok = true;
+          } catch(err){
+            loadedArr[ci] = 0;
+            const msg = String(err && err.message || '');
+            // Retry transient network/timeout/429/5xx errors only (never 400/403/413).
+            const transient = !/HTTP 4\d\d/.test(msg) || /HTTP 429/.test(msg);
+            if(transient && attempt < 2){
+              await new Promise(r => setTimeout(r, (attempt + 1) * 1500));
+              continue;
+            }
+            failed.push(...ch.files);
+            doneCount += ch.files.length;
+            updateProg();
+            break;
+          }
         }
       }
     }
     // 6 parallel batch workers saturate upload bandwidth without head-of-line blocking.
     await Promise.all([worker(), worker(), worker(), worker(), worker(), worker()]);
     if(failed.length){
-      queue.unshift(...failed);
-      $('#status').textContent = failed.length + ' file(s) failed to upload and are still queued — drop them again to retry.';
+      $('#status').textContent = failed.length + ' file(s) failed to upload — check your connection and drop them again to retry.';
     }
     rejected.forEach(x => { $('#status').textContent = 'Skipped ' + x.name + ': ' + x.reason; });
 
@@ -1513,7 +1588,7 @@ function updateBulkDeleteBtn(){
 async function restoreFiles(ids){
   if(!ids || !ids.length) return;
   $('#status').textContent = 'Restoring ' + ids.length + ' image' + (ids.length===1?'':'s') + '…';
-  await fetch('?action=restore', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({files: ids})});
+  await fetch('?action=restore', {method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF}, body: JSON.stringify({files: ids})});
   await processAll();
   await refreshGroups();
   $('#status').textContent = 'Restored ' + ids.length + ' image' + (ids.length===1?'':'s') + ' from trash.';
@@ -1555,7 +1630,7 @@ async function openTrashModal(){
     await restoreFiles(j.items.map(x => x.id));
   };
   $('#trash-empty-all').onclick = async () => {
-    const r2 = await fetch('?action=empty_trash', {method:'POST'});
+    const r2 = await fetch('?action=empty_trash', {method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF}});
     const j2 = await r2.json();
     renderStorage(j2.storage);
     tdlg.close();
@@ -1596,7 +1671,7 @@ async function deleteFiles(ids){
   }).filter(Boolean);
   cards.forEach(c => c.classList.add('deleting'));
   await new Promise(r => setTimeout(r, 300));
-  const r = await fetch('?action=delete', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({files: ids})});
+  const r = await fetch('?action=delete', {method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF}, body: JSON.stringify({files: ids})});
   const j = await r.json();
   const removed = new Set(j.deleted || ids);
   if(lastData && lastData.files){
@@ -1790,10 +1865,13 @@ function stepGroup(d){
   showViewer();
 }
 const _preloadCache = new Set();
+const _preloadInFlight = new Set();
 function preloadUrl(url){
-  if(!url || _preloadCache.has(url)) return;
-  _preloadCache.add(url);
+  if(!url || _preloadCache.has(url) || _preloadInFlight.has(url)) return;
+  _preloadInFlight.add(url);
   const im = new Image();
+  im.onload = () => { _preloadInFlight.delete(url); _preloadCache.add(url); };
+  im.onerror = () => { _preloadInFlight.delete(url); };
   im.src = url;
 }
 function preloadNeighbors(){
@@ -1942,40 +2020,51 @@ function setKeeperCurrent(){
   showViewer();
   $('#status').textContent = 'Keeper set to ' + lastData.files[id].orig + ' — the rest in this group are checked for delete.';
 }
+let viewerDeleting = false;
 async function viewerDelete(){
+  if(viewerDeleting) return;
   const id = vw.list[vw.idx];
-  const oldGi = vw.gi;
-  const oldList = vw.list.slice();
-  if(!(await deleteFiles([id]))) return;
-  if(!dlg.open) return;
-  const still = oldList.filter(x => lastData.files[x]);
-  if(oldGi === -2){
-    if(lastSingles.length){
-      vw = {list: lastSingles.slice(), idx: Math.min(vw.idx, lastSingles.length - 1), gi: -2, compare: false};
-      showViewer();
-    } else {
-      const secs = getViewerSections();
-      if(secs.length){ vw = {list: secs[secs.length - 1].list, idx: 0, gi: secs[secs.length - 1].gi, compare: false}; showViewer(); }
-      else closeViewer();
-    }
-    return;
-  }
-  if(still.length){
-    const gi = lastStable.findIndex(g => g.members.some(m => still.includes(m)));
-    if(gi >= 0){
-      vw = {list: lastStable[gi].members.slice(), idx: Math.min(vw.idx, lastStable[gi].members.length - 1), gi, compare: vw.compare};
-      showViewer();
+  if(!id) return;
+  viewerDeleting = true;
+  const delBtn = $('#vdel');
+  if(delBtn) delBtn.disabled = true;
+  try {
+    const oldGi = vw.gi;
+    const oldList = vw.list.slice();
+    if(!(await deleteFiles([id]))) return;
+    if(!dlg.open) return;
+    const still = oldList.filter(x => lastData.files[x]);
+    if(oldGi === -2){
+      if(lastSingles.length){
+        vw = {list: lastSingles.slice(), idx: Math.min(vw.idx, lastSingles.length - 1), gi: -2, compare: false};
+        showViewer();
+      } else {
+        const secs = getViewerSections();
+        if(secs.length){ vw = {list: secs[secs.length - 1].list, idx: 0, gi: secs[secs.length - 1].gi, compare: false}; showViewer(); }
+        else closeViewer();
+      }
       return;
     }
-  }
-  // Entire group was deleted — advance to next section or close.
-  const secs = getViewerSections();
-  if(secs.length){
-    const nextSec = secs[Math.min(oldGi, secs.length - 1)] || secs[0];
-    vw = {list: nextSec.list, idx: 0, gi: nextSec.gi, compare: false};
-    showViewer();
-  } else {
-    closeViewer();
+    if(still.length){
+      const gi = lastStable.findIndex(g => g.members.some(m => still.includes(m)));
+      if(gi >= 0){
+        vw = {list: lastStable[gi].members.slice(), idx: Math.min(vw.idx, lastStable[gi].members.length - 1), gi, compare: vw.compare};
+        showViewer();
+        return;
+      }
+    }
+    // Entire group was deleted — advance to next section or close.
+    const secs = getViewerSections();
+    if(secs.length){
+      const nextSec = secs[Math.min(oldGi, secs.length - 1)] || secs[0];
+      vw = {list: nextSec.list, idx: 0, gi: nextSec.gi, compare: false};
+      showViewer();
+    } else {
+      closeViewer();
+    }
+  } finally {
+    viewerDeleting = false;
+    if(delBtn) delBtn.disabled = false;
   }
 }
 dlg.addEventListener('close', unlockScroll);
@@ -2071,7 +2160,7 @@ $('#clear').addEventListener('click', async () => {
   box.style.transition = 'opacity .3s ease';
   box.style.opacity = '0';
   await new Promise(r => setTimeout(r, 300));
-  const r = await fetch('?action=clear', {method:'POST'});
+  const r = await fetch('?action=clear', {method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF}});
   const j = await r.json();
   resetGroupOrder();
   await refreshGroups();
