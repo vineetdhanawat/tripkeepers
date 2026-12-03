@@ -215,8 +215,10 @@ function purge_expired() {
     $purged_trash = [];
     foreach (glob(__DIR__ . '/trash/*') ?: [] as $t) {
         if (is_file($t) && filemtime($t) < $cutoff) {
+            $tid = basename($t);
             @unlink($t);
-            $purged_trash[] = basename($t);
+            @unlink(__DIR__ . '/thumbs/' . $tid . '.jpg');
+            $purged_trash[] = $tid;
         }
     }
     if ($purged_trash) {
@@ -769,7 +771,10 @@ if ($action === 'empty_trash' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') 
     verify_csrf();
     $purged = 0;
     foreach (glob(__DIR__ . '/trash/*') ?: [] as $t) {
-        if (is_file($t) && @unlink($t)) $purged++;
+        if (is_file($t) && @unlink($t)) {
+            @unlink(__DIR__ . '/thumbs/' . basename($t) . '.jpg');
+            $purged++;
+        }
     }
     update_state(function (&$state) {
         $state['trash'] = [];
@@ -780,10 +785,16 @@ if ($action === 'empty_trash' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') 
 if ($action === 'trash_list') {
     $state = load_state();
     $items = [];
+    $t_start = microtime(true);
     foreach (glob(__DIR__ . '/trash/*') ?: [] as $t) {
         if (!is_file($t)) continue;
         $id = basename($t);
         $meta = $state['trash'][$id] ?? null;
+        $is_heic = is_heic_id($id);
+        $thumb_file = __DIR__ . '/thumbs/' . $id . '.jpg';
+        if ($is_heic && !is_file($thumb_file) && (microtime(true) - $t_start) < 5.0) {
+            make_heic_outputs($t, null, $thumb_file);
+        }
         $items[] = [
             'id'         => $id,
             'orig'       => $meta['orig'] ?? $id,
@@ -791,7 +802,8 @@ if ($action === 'trash_list') {
             'w'          => (int)($meta['w'] ?? 0),
             'h'          => (int)($meta['h'] ?? 0),
             'deleted_at' => (int)($meta['deleted_at'] ?? @filemtime($t)),
-            'is_heic'    => is_heic_id($id),
+            'is_heic'    => $is_heic,
+            'thumb'      => is_file($thumb_file) ? ('thumbs/' . $id . '.jpg') : null,
         ];
     }
     usort($items, function ($a, $b) { return $b['deleted_at'] <=> $a['deleted_at']; });
@@ -860,8 +872,8 @@ if ($action === 'delete' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                 // trashed files a fresh window instead of using upload time.
                 @touch(__DIR__ . '/trash/' . $id, $now);
             }
-            @unlink(__DIR__ . '/thumbs/' . $id . '.jpg');
-            @unlink(display_copy_path($id)); // Compressed JPEG preview copy
+            // Keep tiny 400px thumb for fast Trash previews (including HEIC); unlink only the large 1600px display copy.
+            @unlink(display_copy_path($id));
             $entry = $state['files'][$id];
             $entry['deleted_at'] = $now;
             $state['trash'][$id] = $entry;
@@ -887,8 +899,8 @@ if ($action === 'clear' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                 @rename($src, __DIR__ . '/trash/' . $id);
                 @touch(__DIR__ . '/trash/' . $id, $now);
             }
-            @unlink(__DIR__ . '/thumbs/' . $id . '.jpg');
-            @unlink(display_copy_path($id)); // Compressed JPEG preview copy
+            // Keep tiny 400px thumb for fast Trash previews (including HEIC); unlink only the large 1600px display copy.
+            @unlink(display_copy_path($id));
             $entry = $state['files'][$id];
             $entry['deleted_at'] = $now;
             $state['trash'][$id] = $entry;
@@ -1032,11 +1044,64 @@ header('Content-Type: text/html; charset=utf-8');
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="csrf-token" content="<?php echo htmlspecialchars($_SESSION['csrf'] ?? ''); ?>">
-<title>TripKeepers — Photo Dedup Service</title>
+<title>TripKeepers — Photo &amp; Video Dedup Service</title>
 <style>
-  body{font-family:system-ui,-apple-system,sans-serif;max-width:1100px;margin:0 auto;padding:20px;color:#222;background:#fafafa}
+  body{font-family:system-ui,-apple-system,sans-serif;max-width:1120px;margin:0 auto;padding:20px;color:#222;background:#fafafa}
   h1{font-size:24px;margin:0 0 4px}
   h1 span.tag{font-size:15px;font-weight:400;color:#666;margin-left:6px}
+  .tabs{display:flex;gap:8px;align-items:center;margin:10px 0 14px;border-bottom:1px solid #e5e5e5;padding-bottom:10px;flex-wrap:wrap}
+  .tab-btn{padding:8px 16px;border:1px solid #d1d5db;border-radius:999px;background:#fff;color:#374151;font-weight:500;font-size:14px;cursor:pointer;display:inline-flex;align-items:center;gap:7px}
+  .tab-btn:hover{background:#f3f4f6}
+  .tab-btn.active{background:#2563eb;color:#fff;border-color:#2563eb}
+  .tab-badge{font-size:11.5px;font-weight:600;background:rgba(0,0,0,.08);color:inherit;padding:1px 7px;border-radius:999px;display:none}
+  .tab-btn.active .tab-badge{background:rgba(255,255,255,.24);color:#fff}
+  .vd-privacy{background:#eff6ff;border:1px solid #bfdbfe;color:#1e40af;border-radius:10px;padding:9px 14px;font-size:13px;margin:0 0 14px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+  #vd-drop{border:2px dashed #aaa;border-radius:12px;padding:26px 20px;text-align:center;background:#fff;cursor:pointer}
+  #vd-drop.over{border-color:#2563eb;background:#eff6ff}
+  .vd-drop-actions{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px}
+  .vd-stats{background:#fff;border:1px solid #e5e5e5;border-radius:10px;padding:10px 14px;margin:0 0 14px;font-size:13px;color:#444;display:none;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+  #vd-prog{background:#fff;border:1px solid #e5e5e5;border-radius:10px;padding:12px 14px;margin:14px 0;display:none}
+  .vd-prog-top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;font-size:13px}
+  #vd-bar{width:0%;height:100%;background:#2563eb;transition:width .2s ease}
+  .vd-card{width:270px;display:flex;flex-direction:column}
+  .vd-filmwrap{position:relative;border-radius:6px;overflow:hidden;background:#111;cursor:pointer;height:110px;display:flex;align-items:center;justify-content:center}
+  .vd-filmwrap img{width:100%;height:100%;object-fit:cover;display:block}
+  .vd-novid{color:#9ca3af;font-size:12px;text-align:center;padding:8px}
+  .vd-dur-pill{position:absolute;right:6px;bottom:6px;background:rgba(0,0,0,.78);color:#fff;font-size:11px;font-weight:600;padding:2px 6px;border-radius:4px;font-variant-numeric:tabular-nums}
+  .vd-res-pill{position:absolute;left:6px;bottom:6px;background:rgba(0,0,0,.72);color:#e5e7eb;font-size:11px;padding:2px 6px;border-radius:4px}
+  .vd-play-icon{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.12);opacity:0;transition:opacity .15s;color:#fff;font-size:28px;text-shadow:0 2px 8px rgba(0,0,0,.6)}
+  .vd-filmwrap:hover .vd-play-icon{opacity:1}
+  .badge.trim{background:#ede9fe;color:#5b21b6}
+  .badge.warn{background:#ffedd5;color:#9a3412}
+  #vd-viewer{border:none;border-radius:12px;padding:0;max-width:min(96vw,1160px);width:100%;background:#111;color:#eee}
+  #vd-viewer::backdrop{background:rgba(0,0,0,.82)}
+  #vd-viewer .vbody{padding:14px}
+  #vd-viewer .vtop{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+  #vd-viewer .vcount{font-size:14px;color:#bbb}
+  #vd-viewer .vtop button{background:#222;color:#eee;border-color:#555;padding:5px 10px;font-size:12px}
+  #vd-viewer .vstage{display:flex;gap:12px;justify-content:center;align-items:stretch;min-height:240px}
+  #vd-viewer .vpane{flex:1 1 0;min-width:0;display:flex;flex-direction:column;align-items:center;background:#000;border-radius:8px;padding:6px}
+  #vd-viewer .vpane-label{font-size:12px;color:#9ca3af;margin-bottom:6px;width:100%;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #vd-viewer video{width:100%;max-height:60vh;border-radius:4px;background:#000}
+  #vd-viewer .syncbar{display:flex;align-items:center;gap:10px;margin:10px 0 6px;background:#1c1c1c;padding:8px 12px;border-radius:8px}
+  #vd-viewer .syncbar button{background:#2a2a2a;color:#eee;border-color:#555;padding:5px 10px;font-size:12.5px}
+  #vd-viewer .syncbar input[type=range]{flex:1;accent-color:#2563eb}
+  #vd-viewer .syncbar .stime{font-size:12px;color:#ccc;font-variant-numeric:tabular-nums;min-width:86px;text-align:right}
+  #vd-viewer .vmeta{font-size:13px;color:#bbb;margin:8px 0;word-break:break-word}
+  #vd-viewer .vstrip{display:flex;gap:8px;overflow-x:auto;padding:6px 0}
+  #vd-viewer .vstrip button{border:2px solid transparent;border-radius:6px;padding:0;background:#222;cursor:pointer;flex:0 0 auto;overflow:hidden}
+  #vd-viewer .vstrip button.on{border-color:#2563eb}
+  #vd-viewer .vstrip button.marked{opacity:.55;border-color:#dc2626}
+  #vd-viewer .vstrip button.marked.on{opacity:1;border-color:#f87171}
+  #vd-viewer .vstrip img{width:104px;height:52px;object-fit:cover;display:block}
+  #vd-viewer .vbtns{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  #vd-viewer .vbtns button{background:#222;color:#eee;border-color:#555}
+  #vd-viewer .vbtns button.primary{background:#2563eb;border-color:#2563eb}
+  #vd-viewer .vbtns button.danger{background:#b91c1c;border-color:#b91c1c}
+  #vd-scriptdlg{border:none;border-radius:12px;padding:0;max-width:min(96vw,740px);width:100%;background:#fff;color:#222;box-shadow:0 20px 45px rgba(0,0,0,.25)}
+  #vd-scriptdlg::backdrop{background:rgba(0,0,0,.6)}
+  #vd-scriptdlg .sbody{padding:18px;display:flex;flex-direction:column;gap:12px}
+  #vd-scriptdlg textarea{width:100%;height:220px;font-family:ui-monospace,Consolas,monospace;font-size:12px;padding:10px;border:1px solid #ccc;border-radius:8px;box-sizing:border-box}
   .sub{color:#666;margin:0 0 18px}
   #drop{border:2px dashed #aaa;border-radius:12px;padding:28px;text-align:center;background:#fff;cursor:pointer}
   #drop.over{border-color:#2563eb;background:#eff6ff}
@@ -1120,13 +1185,20 @@ header('Content-Type: text/html; charset=utf-8');
 </style>
 </head>
 <body>
-<h1>TripKeepers <span class="tag">— Photo Dedup Service</span></h1>
-<p class="sub">Upload ~100 trip photos. Same-shot / near-duplicates get grouped so you can keep the best and delete the rest. Click any photo to preview it full-size — arrow keys or swipe move within its group. Files are deleted to a trash folder on the server, not permanently. Uploads auto-delete after 7 days; trashed files are purged 7 days after you delete them. Download keepers (.zip) saves everything still uploaded, with original filenames.</p>
+<h1>TripKeepers <span class="tag">— Photo &amp; Video Dedup Service</span></h1>
+<div class="tabs" role="tablist">
+  <button type="button" class="tab-btn active" id="tab-btn-photos" role="tab" aria-selected="true">📷 Photos <span class="note" style="color:inherit;opacity:.75;font-weight:400">(Server)</span> <span class="tab-badge" id="tab-badge-photos"></span></button>
+  <button type="button" class="tab-btn" id="tab-btn-videos" role="tab" aria-selected="false">🎬 Videos <span class="note" style="color:inherit;opacity:.75;font-weight:400">(Local · Zero Upload)</span> <span class="tab-badge" id="tab-badge-videos"></span></button>
+  <?php if (DEDUP_PASSWORD !== '') echo '<a href="?action=logout" style="margin-left:auto;font-size:13px">Sign out</a>'; ?>
+</div>
+
+<div id="tab-photos">
+<p class="sub">Upload trip photos (mixed photo + video drops automatically route videos to the local Videos tab with zero upload). Same-shot / near-duplicates get grouped so you can keep the best and delete the rest. Files are deleted to a server trash folder (7-day recovery). Download keepers (.zip) saves everything still uploaded, with original filenames.</p>
 
 <div id="storage" class="storage-bar" style="display:none"></div>
 
-<div id="drop">Drop images here, or click to choose<br><span class="note">JPG, PNG, WebP, GIF, HEIC — drop as many as you like, they upload 4 at a time with a live progress bar. HEIC files are kept as-is; a JPEG copy is made for preview and comparison, and downloads always give you the original file.</span>
-<input type="file" id="picker" multiple accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,.heic,.heif" hidden></div>
+<div id="drop">Drop photos (or mixed photos + videos) here, or click to choose<br><span class="note">JPG, PNG, WebP, GIF, HEIC/HIF — uploaded in parallel with a live progress bar. Any videos dropped here are automatically scanned locally in the Videos tab (never uploaded).</span>
+<input type="file" id="picker" multiple accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,.heic,.heif,.hif,video/*,.mp4,.mov,.m4v,.webm,.mkv" hidden></div>
 
 <div class="row">
   <label>Algorithm: <select id="algo"><option value="colour" selected>Colour histogram</option><option value="dhash">dHash</option><option value="phash">pHash</option></select></label>
@@ -1136,7 +1208,6 @@ header('Content-Type: text/html; charset=utf-8');
   <button id="del-all-checked" class="primary" style="display:none">Delete all checked</button>
   <button id="download">Download keepers (.zip)</button>
   <button id="clear" class="danger">Clear all uploads</button>
-  <?php if (DEDUP_PASSWORD !== '') echo '<a href="?action=logout" style="margin-left:auto">Sign out</a>'; ?>
 </div>
 <p class="note">Colour is the default — it ignores layout, so it can catch same-scene shots with different framing, but it can also match different photos that share a palette — treat Colour groups as review-only. dHash is best for same-shot copies. Burst mode lets photos taken seconds apart group at the loosest bar for the chosen algorithm.</p>
 <p id="status"></p>
@@ -1156,6 +1227,107 @@ header('Content-Type: text/html; charset=utf-8');
   <div id="progtext" class="note" style="margin-top:7px"></div>
 </div>
 <div id="results"></div>
+</div><!-- /#tab-photos -->
+
+<div id="tab-videos" style="display:none">
+<p class="sub">Find duplicate, re-encoded, trimmed, or multi-take trip videos right in your browser. Streams directly from disk so 10+ GB of clips scan in under a minute with <strong>zero upload</strong> and low memory. Open a folder in Chrome/Edge to move duplicates straight into a local <code>_TripKeepers_Trash</code> folder, or drop files in any browser to export a safe 1-click move script.</p>
+<div class="vd-privacy">
+  <span>🔒 <strong>100% local &amp; private:</strong> Videos never leave your computer — zero server upload, zero disk quota used.</span>
+  <span id="vd-fs-mode-badge" class="note" style="color:#1e40af;font-weight:500"></span>
+</div>
+<div id="vd-stats" class="vd-stats"></div>
+<div id="vd-drop">
+  <strong>Drop trip videos here</strong>, or choose a folder / files<br>
+  <span class="note">MP4, MOV (H.264 &amp; HEVC), M4V, WebM, MKV — short trip clips (seconds to a few minutes) work best.</span>
+  <div class="vd-drop-actions">
+    <button type="button" id="vd-open-folder" class="primary">Open video folder (direct trash)</button>
+    <button type="button" id="vd-pick-files">Choose video files</button>
+  </div>
+  <input type="file" id="vd-picker" multiple accept="video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi,.3gp" hidden>
+</div>
+<div class="row">
+  <label>Algorithm:
+    <select id="vd-algo">
+      <option value="dhash" selected>dHash (best for same video)</option>
+      <option value="phash">pHash (best for re-encodes)</option>
+      <option value="colour">Colour palette (broad takes)</option>
+    </select>
+  </label>
+  <label>Similarity: <select id="vd-threshold"></select></label>
+  <label><input type="checkbox" id="vd-burst" checked> Multi-take burst (within 3 min)</label>
+  <label><input type="checkbox" id="vd-trim-match" checked> Detect trimmed clips</label>
+  <label><input type="checkbox" id="vd-group-live" checked> Group &lt;3.5s Live Photo .MOVs separately</label>
+  <button id="vd-regroup">Regroup</button>
+  <button id="vd-act-checked" class="primary" style="display:none">Move checked to trash</button>
+  <button id="vd-clear-list" class="danger" style="display:none">Clear list</button>
+</div>
+<p id="vd-status" style="color:#444;min-height:1.2em"></p>
+<div id="vd-prog">
+  <div class="vd-prog-top">
+    <span id="vd-proglabel">Scanning videos…</span>
+    <span class="prog-eta" id="vd-progeta"></span>
+  </div>
+  <div class="prog-track"><div id="vd-bar"></div></div>
+  <div id="vd-progtext" class="note" style="margin-top:7px"></div>
+</div>
+<div id="vd-results"></div>
+</div><!-- /#tab-videos -->
+
+<dialog id="vd-viewer" aria-label="Video comparison player">
+  <div class="vbody">
+    <div class="vtop">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="vcount" id="vd-vcount" aria-live="polite"></span>
+        <button id="vd-vgprev" title="Previous group ([ or ↑)">← Prev group</button>
+        <button id="vd-vgnext" title="Next group (] or ↓)">Next group →</button>
+      </div>
+      <button id="vd-vclose" aria-label="Close player">Close ✕</button>
+    </div>
+    <div class="vstage">
+      <div class="vpane" id="vd-compare-pane" style="display:none">
+        <div class="vpane-label" id="vd-compare-label">Keeper</div>
+        <video id="vd-compare-vid" playsinline muted controls></video>
+      </div>
+      <div class="vpane">
+        <div class="vpane-label" id="vd-main-label" style="display:none">Current</div>
+        <video id="vd-main-vid" playsinline controls></video>
+      </div>
+    </div>
+    <div class="syncbar">
+      <button id="vd-vplay" type="button">▶ Play (Space)</button>
+      <button id="vd-vmute" type="button">🔊 Audio</button>
+      <input type="range" id="vd-vseek" min="0" max="1000" value="0" step="1">
+      <span class="stime" id="vd-vtime">0:00 / 0:00</span>
+    </div>
+    <div class="vmeta" id="vd-vmeta"></div>
+    <div class="vstrip" id="vd-vstrip"></div>
+    <div class="vbtns">
+      <button id="vd-vprev">← Prev</button>
+      <button id="vd-vnext">Next →</button>
+      <button id="vd-vkeeper" class="primary">Set as keeper (K)</button>
+      <button id="vd-vtoggle">Mark for delete (M)</button>
+      <button id="vd-vcompare">Compare with keeper (C)</button>
+      <button id="vd-vdel" class="danger">Move to trash now (X)</button>
+    </div>
+    <p class="note" style="color:#999;margin:10px 0 0">Space play/pause · ← → video · ↑ ↓ or [ ] switch group · K set keeper · M toggle keep/delete · C synced compare · X trash now · Esc close</p>
+  </div>
+</dialog>
+
+<dialog id="vd-scriptdlg" aria-label="Cleanup script">
+  <div class="sbody">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+      <strong style="font-size:17px" id="vd-script-title">Move duplicates to _TripKeepers_Trash</strong>
+      <button id="vd-script-close" type="button">Close ✕</button>
+    </div>
+    <p class="note" style="margin:0">Because files were added via drag-and-drop / file picker (browser sandbox), download and run this safe script inside your video folder. Nothing is permanently deleted — files are moved to <code>_TripKeepers_Trash/</code>.</p>
+    <div class="row" style="margin:0">
+      <button type="button" id="vd-script-ps1" class="primary">Download Windows (.ps1)</button>
+      <button type="button" id="vd-script-sh">Download macOS / Linux (.sh)</button>
+      <button type="button" id="vd-script-copy">Copy to clipboard</button>
+    </div>
+    <textarea id="vd-script-box" readonly></textarea>
+  </div>
+</dialog>
 
 <dialog id="viewer" aria-label="Photo preview">
   <div class="vbody">
@@ -1639,9 +1811,11 @@ async function openTrashModal(){
   const totalBytes = j.items.reduce((s, x) => s + (x.size || 0), 0);
   subEl.textContent = j.items.length + ' file' + (j.items.length===1?'':'s') + ' · ' + fmt(totalBytes);
   listEl.innerHTML = j.items.map(it => {
-    const preview = it.is_heic
-      ? '<div class="noimg">HEIC</div>'
-      : '<img src="trash/' + esc(it.id) + '" alt="' + esc(it.orig) + '" loading="lazy">';
+    const preview = it.thumb
+      ? '<img src="' + esc(it.thumb) + '" alt="' + esc(it.orig) + '" loading="lazy">'
+      : (it.is_heic
+          ? '<div class="noimg">HEIC</div>'
+          : '<img src="trash/' + esc(it.id) + '" alt="' + esc(it.orig) + '" loading="lazy">');
     const dims = (it.w && it.h) ? (it.w + '×' + it.h + ' · ') : '';
     return '<div class="tcard">'
       + preview
@@ -1760,7 +1934,10 @@ function cardHtml(f, id, isKeeper, isSharpest, withCheckbox, keeperFile, algo, i
 }
 function render(j, keepFrozen, checkedMap){
   const box = $('#results');
-  if(!Object.keys(j.files).length){ box.innerHTML = ''; lastStable = []; lastSingles = []; updateBulkDeleteBtn(); return; }
+  const pCount = Object.keys(j.files).length;
+  const pBadge = $('#tab-badge-photos');
+  if(pBadge){ pBadge.textContent = pCount ? String(pCount) : ''; pBadge.style.display = pCount ? 'inline-block' : 'none'; }
+  if(!pCount){ box.innerHTML = ''; lastStable = []; lastSingles = []; updateBulkDeleteBtn(); return; }
   if(!keepFrozen){
     const inGroup = {};
     j.groups.forEach(g => g.members.forEach(m => inGroup[m] = true));
@@ -2115,11 +2292,39 @@ $('#results').addEventListener('pointerover', e => {
   preloadUrl(displayUrl(im.dataset.id));
 });
 
+function switchTab(which){
+  const isVid = which === 'videos';
+  $('#tab-photos').style.display = isVid ? 'none' : 'block';
+  $('#tab-videos').style.display = isVid ? 'block' : 'none';
+  $('#tab-btn-photos').classList.toggle('active', !isVid);
+  $('#tab-btn-videos').classList.toggle('active', isVid);
+  $('#tab-btn-photos').setAttribute('aria-selected', String(!isVid));
+  $('#tab-btn-videos').setAttribute('aria-selected', String(isVid));
+  try { history.replaceState(null, '', isVid ? '#videos' : '#photos'); } catch(e){}
+}
+$('#tab-btn-photos').addEventListener('click', () => switchTab('photos'));
+$('#tab-btn-videos').addEventListener('click', () => switchTab('videos'));
+if(location.hash === '#videos') switchTab('videos');
+window.TripKeepersApp = { switchTab, uploadPhotos: handleFiles };
+
+function routeDroppedFiles(files){
+  const imgs = files.filter(f => f.type.startsWith('image/') || /\.(heic|heif|hif)$/i.test(f.name));
+  const vids = files.filter(f => f.type.startsWith('video/') || /\.(mp4|mov|m4v|webm|mkv|avi|3gp)$/i.test(f.name));
+  if(vids.length && window.VideoDedup){
+    window.VideoDedup.ingestFiles(vids);
+    if(!imgs.length){ switchTab('videos'); return; }
+  }
+  if(imgs.length){
+    handleFiles(imgs);
+    if(vids.length) $('#status').textContent = 'Uploading ' + imgs.length + ' photo(s) to server · ' + vids.length + ' video(s) scanning locally in the Videos tab.';
+  }
+}
+
 $('#drop').addEventListener('click', () => $('#picker').click());
-$('#picker').addEventListener('change', e => { handleFiles([...e.target.files]); e.target.value = ''; });
+$('#picker').addEventListener('change', e => { routeDroppedFiles([...e.target.files]); e.target.value = ''; });
 ['dragover','dragenter'].forEach(ev => $('#drop').addEventListener(ev, e => { e.preventDefault(); $('#drop').classList.add('over'); }));
 ['dragleave','drop'].forEach(ev => $('#drop').addEventListener(ev, e => { e.preventDefault(); $('#drop').classList.remove('over'); }));
-$('#drop').addEventListener('drop', e => handleFiles([...e.dataTransfer.files].filter(f => f.type.startsWith('image/') || /\.hei[cf]$/i.test(f.name))));
+$('#drop').addEventListener('drop', e => { e.preventDefault(); routeDroppedFiles([...e.dataTransfer.files]); });
 $('#regroup').addEventListener('click', () => { resetGroupOrder(); refreshGroups(); });
 $('#del-all-checked').addEventListener('click', async () => {
   const ids = [...document.querySelectorAll('#results .pick:checked')].map(c => c.dataset.id);
@@ -2170,5 +2375,6 @@ $('#clear').addEventListener('click', async () => {
 rebuildThresholds();
 processAll().then(refreshGroups);
 </script>
+<script src="video-dedup.js"></script>
 </body>
 </html>
