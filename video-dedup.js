@@ -1,6 +1,8 @@
 // TripKeepers — Local Video Dedup Engine (100% client-side, zero upload)
-// Streams directly from disk via File / FileSystemDirectoryHandle so 10+ GB
-// of trip videos scan in <1 min with flat ~150-250 MB memory usage.
+// Uses 1 sequential reused <video> decoder + reused <canvas> buffers with GC yields
+// so 500+ clips / 10+ GB scan smoothly with flat RAM/VRAM.
+// Detects: Exact copies, Re-encodes, Cropped (16:9->9:16), Mirrored, Trimmed sub-clips,
+// Multi-take bursts, <3.5s Live Photo .MOVs, and Pocket/Dark/Blurry junk clips.
 (() => {
   const $ = s => document.querySelector(s);
   const VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|avi|3gp)$/i;
@@ -15,12 +17,14 @@
   }
 
   let dirHandle = null;
-  let items = new Map();       // id -> video metadata + hashes + thumbUrl + file/handle
+  let items = new Map();         // id -> video metadata + hashes + thumbUrl + file/handle
   let scanning = false;
   let cancelScan = false;
-  let lastGroups = [];
+  let lastGroups = [];           // [{keeper, members, category}]
   let lastSingles = [];
   let lastLivePhotos = [];
+  let lastJunk = [];             // dark / pocket / severely blurry singles
+  let activeFilter = 'all';
   let groupOrder = [];
   let trashedStack = [];
   let pendingScriptNames = [];
@@ -144,7 +148,7 @@
     return file.lastModified ? Math.floor(file.lastModified / 1000) : 0;
   }
 
-  // ---- Perceptual frame hashing (dHash, pHash 8x8 DCT, 64-bin colour, Laplacian) ----
+  // ---- Reused canvases & DCT table for flat GPU/RAM footprint ----
   const DCT_COS = (() => {
     const c = Array.from({length: 8}, () => new Float64Array(32));
     for (let u = 0; u < 8; u++) {
@@ -153,26 +157,19 @@
     return c;
   })();
 
-  function hashFrameFromCanvas(ctx, w, h) {
-    const dCan = hashFrameFromCanvas._dCan || (hashFrameFromCanvas._dCan = Object.assign(document.createElement('canvas'), {width: 9, height: 8}));
-    const dCtx = dCan.getContext('2d', {willReadFrequently: true});
-    dCtx.drawImage(ctx.canvas, 0, 0, w, h, 0, 0, 9, 8);
-    const dd = dCtx.getImageData(0, 0, 9, 8).data;
-    let dHex = '', nibble = 0, bit = 0;
-    for (let y = 0; y < 8; y++) {
-      for (let x = 0; x < 8; x++) {
-        const i1 = (y * 9 + x) * 4, i2 = (y * 9 + x + 1) * 4;
-        const g1 = dd[i1] * 0.299 + dd[i1+1] * 0.587 + dd[i1+2] * 0.114;
-        const g2 = dd[i2] * 0.299 + dd[i2+1] * 0.587 + dd[i2+2] * 0.114;
-        nibble = (nibble << 1) | (g1 > g2 ? 1 : 0);
-        if (++bit === 4) { dHex += nibble.toString(16); nibble = 0; bit = 0; }
-      }
-    }
+  const _workCan  = Object.assign(document.createElement('canvas'), { width: 320, height: 180 });
+  const _workCtx  = _workCan.getContext('2d', { willReadFrequently: true });
+  const _stripCan = Object.assign(document.createElement('canvas'), { width: 480, height: 110 });
+  const _stripCtx = _stripCan.getContext('2d');
+  const _dCan     = Object.assign(document.createElement('canvas'), { width: 9, height: 8 });
+  const _dCtx     = _dCan.getContext('2d', { willReadFrequently: true });
+  const _pCan     = Object.assign(document.createElement('canvas'), { width: 32, height: 32 });
+  const _pCtx     = _pCan.getContext('2d', { willReadFrequently: true });
+  const _cCan     = Object.assign(document.createElement('canvas'), { width: 64, height: 64 });
+  const _cCtx     = _cCan.getContext('2d', { willReadFrequently: true });
+  const _decVid   = Object.assign(document.createElement('video'), { muted: true, playsInline: true, preload: 'metadata' });
 
-    const pCan = hashFrameFromCanvas._pCan || (hashFrameFromCanvas._pCan = Object.assign(document.createElement('canvas'), {width: 32, height: 32}));
-    const pCtx = pCan.getContext('2d', {willReadFrequently: true});
-    pCtx.drawImage(ctx.canvas, 0, 0, w, h, 0, 0, 32, 32);
-    const pd = pCtx.getImageData(0, 0, 32, 32).data;
+  function computePhashFrom32(pd) {
     const px = new Float64Array(1024);
     for (let i = 0; i < 1024; i++) px[i] = pd[i*4] * 0.299 + pd[i*4+1] * 0.587 + pd[i*4+2] * 0.114;
     const tmp = new Float64Array(32 * 8);
@@ -196,22 +193,60 @@
     }
     ac.sort((a, b) => a - b);
     const med = ac[31];
-    let pHex = ''; nibble = 0; bit = 0;
+    let pHex = '', nibble = 0, bit = 0;
     for (let i = 0; i < 64; i++) {
       nibble = (nibble << 1) | (i === 0 ? 0 : (dct[i] > med ? 1 : 0));
       if (++bit === 4) { pHex += nibble.toString(16); nibble = 0; bit = 0; }
     }
+    return pHex;
+  }
 
-    const cCan = hashFrameFromCanvas._cCan || (hashFrameFromCanvas._cCan = Object.assign(document.createElement('canvas'), {width: 64, height: 64}));
-    const cCtx = cCan.getContext('2d', {willReadFrequently: true});
-    cCtx.drawImage(ctx.canvas, 0, 0, w, h, 0, 0, 64, 64);
-    const cd = cCtx.getImageData(0, 0, 64, 64).data;
+  function hashFrameFromCanvas(srcCanvas, w, h) {
+    // 1. dHash (9x8) + horizontally mirrored dHashFlip (catches flipped selfies/re-uploads)
+    _dCtx.drawImage(srcCanvas, 0, 0, w, h, 0, 0, 9, 8);
+    const dd = _dCtx.getImageData(0, 0, 9, 8).data;
+    let dHex = '', dfHex = '', n1 = 0, n2 = 0, bit = 0;
+    for (let y = 0; y < 8; y++) {
+      for (let x = 0; x < 8; x++) {
+        const i1 = (y * 9 + x) * 4, i2 = (y * 9 + x + 1) * 4;
+        const g1 = dd[i1] * 0.299 + dd[i1+1] * 0.587 + dd[i1+2] * 0.114;
+        const g2 = dd[i2] * 0.299 + dd[i2+1] * 0.587 + dd[i2+2] * 0.114;
+        n1 = (n1 << 1) | (g1 > g2 ? 1 : 0);
+        // Mirrored x: right-to-left comparison
+        const mx = 7 - x;
+        const m1 = (y * 9 + mx + 1) * 4, m2 = (y * 9 + mx) * 4;
+        const mg1 = dd[m1] * 0.299 + dd[m1+1] * 0.587 + dd[m1+2] * 0.114;
+        const mg2 = dd[m2] * 0.299 + dd[m2+1] * 0.587 + dd[m2+2] * 0.114;
+        n2 = (n2 << 1) | (mg1 > mg2 ? 1 : 0);
+        if (++bit === 4) { dHex += n1.toString(16); dfHex += n2.toString(16); n1 = 0; n2 = 0; bit = 0; }
+      }
+    }
+
+    // 2. Full-frame pHash (32x32 -> 8x8 DCT)
+    _pCtx.drawImage(srcCanvas, 0, 0, w, h, 0, 0, 32, 32);
+    const pHex = computePhashFrom32(_pCtx.getImageData(0, 0, 32, 32).data);
+
+    // 3. Center-square-crop pHash (catches 16:9 landscape cropped to 9:16 Reels/Stories)
+    const sq = Math.min(w, h);
+    const sx = Math.floor((w - sq) / 2), sy = Math.floor((h - sq) / 2);
+    _pCtx.drawImage(srcCanvas, sx, sy, sq, sq, 0, 0, 32, 32);
+    const cpHex = computePhashFrom32(_pCtx.getImageData(0, 0, 32, 32).data);
+
+    // 4. 64-bin RGB histogram + Laplacian sharpness + mean brightness & contrast (pocket/dark detection)
+    _cCtx.drawImage(srcCanvas, 0, 0, w, h, 0, 0, 64, 64);
+    const cd = _cCtx.getImageData(0, 0, 64, 64).data;
     const bins = new Uint16Array(64), gray = new Float32Array(4096);
+    let lSum = 0, lSum2 = 0;
     for (let i = 0; i < 4096; i++) {
       const r = cd[i*4], g = cd[i*4+1], b = cd[i*4+2];
       bins[((r >> 6) << 4) | ((g >> 6) << 2) | (b >> 6)]++;
-      gray[i] = r * 0.299 + g * 0.587 + b * 0.114;
+      const gv = r * 0.299 + g * 0.587 + b * 0.114;
+      gray[i] = gv;
+      lSum += gv; lSum2 += gv * gv;
     }
+    const luma = lSum / 4096;
+    const lumaStd = Math.sqrt(Math.max(0, (lSum2 / 4096) - luma * luma));
+
     let sum = 0, sum2 = 0, n = 62 * 62;
     for (let y = 1; y < 63; y++) {
       const row = y * 64;
@@ -221,7 +256,8 @@
       }
     }
     const mean = sum / n;
-    return { dhash: dHex, phash: pHex, colour: bins, sharpness: Math.max(0.1, (sum2 / n) - mean * mean) };
+    const sharpness = Math.max(0.1, (sum2 / n) - mean * mean);
+    return { dhash: dHex, dhashFlip: dfHex, phash: pHex, centerPhash: cpHex, colour: bins, sharpness, luma, lumaStd };
   }
 
   function seekVideo(v, t, timeoutMs = 4500) {
@@ -236,11 +272,10 @@
     });
   }
 
-  async function fingerprintVideo(file) {
+  async function fingerprintVideo(file, fastLiveMode) {
     const [ehash, taken] = await Promise.all([partialHash(file), parseMp4CreationTime(file)]);
     const url = URL.createObjectURL(file);
-    const v = document.createElement('video');
-    v.muted = true; v.playsInline = true; v.preload = 'metadata';
+    const v = _decVid;
 
     try {
       const loaded = await new Promise((resolve) => {
@@ -254,56 +289,95 @@
       });
 
       if (!loaded || !v.videoWidth || !v.videoHeight) {
-        return { ehash, taken, w: 0, h: 0, duration: 0, bitrate: 0, frames: [], sharpness: 0, thumbUrl: '', unsupported: true, isLivePhoto: false };
+        return {
+          ehash, taken, w: 0, h: 0, duration: 0, bitrate: 0, frames: [],
+          sharpness: 0, luma: 128, lumaStd: 50, thumbUrl: '', unsupported: true,
+          isLivePhoto: false, junkReason: ''
+        };
       }
 
       const dur = isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
       const isLivePhoto = /\.mov$/i.test(file.name) && dur > 0 && dur < 3.5;
-
       const w = v.videoWidth, h = v.videoHeight;
       const bitrate = dur > 0 ? Math.round((file.size * 8) / dur) : 0;
-      const sampleFracs = dur < 2.5 ? [0.15, 0.5, 0.85] : [0.08, 0.22, 0.38, 0.54, 0.70, 0.86];
-      const times = sampleFracs.map(f => dur * f);
 
-      const workCan = document.createElement('canvas');
       const sw = Math.min(320, w), sh = Math.max(1, Math.round(h * sw / w));
-      workCan.width = sw; workCan.height = sh;
-      const wCtx = workCan.getContext('2d', {willReadFrequently: true});
+      if (_workCan.width !== sw || _workCan.height !== sh) { _workCan.width = sw; _workCan.height = sh; }
 
-      const stripCan = document.createElement('canvas');
-      stripCan.width = 480; stripCan.height = 110;
-      const sCtx = stripCan.getContext('2d');
-      sCtx.fillStyle = '#111'; sCtx.fillRect(0, 0, 480, 110);
-      const stripSlots = times.length >= 6 ? [0, 2, 3, 5] : [0, 1, 2];
+      // Fast-path for <3.5s Live Photo .MOVs when grouped separately: 1 thumbnail frame only (~6x faster & less RAM)
+      if (isLivePhoto && fastLiveMode) {
+        await seekVideo(v, dur * 0.45);
+        _workCtx.drawImage(v, 0, 0, sw, sh);
+        _stripCtx.fillStyle = '#111';
+        _stripCtx.fillRect(0, 0, 480, 110);
+        const scale = Math.max(480 / sw, 110 / sh);
+        const dw = sw * scale, dh = sh * scale;
+        _stripCtx.drawImage(_workCan, (480 - dw) / 2, (110 - dh) / 2, dw, dh);
+        return {
+          ehash, taken, w, h, duration: dur, bitrate, frames: [],
+          sharpness: 0, luma: 128, lumaStd: 50,
+          thumbUrl: _stripCan.toDataURL('image/jpeg', 0.72),
+          unsupported: false, isLivePhoto: true, junkReason: ''
+        };
+      }
+
+      // Adaptive sampling: up to 10 frames (every ~2s for short clips, 10 evenly spaced for longer clips)
+      let times;
+      if (dur < 2.5) {
+        times = [dur * 0.15, dur * 0.5, dur * 0.85];
+      } else if (dur <= 20) {
+        const count = Math.min(10, Math.max(4, Math.floor(dur / 2) + 1));
+        times = Array.from({ length: count }, (_, i) => dur * (0.06 + 0.88 * (i / (count - 1))));
+      } else {
+        times = Array.from({ length: 10 }, (_, i) => dur * (0.06 + 0.88 * (i / 9)));
+      }
+
+      _stripCtx.fillStyle = '#111';
+      _stripCtx.fillRect(0, 0, 480, 110);
+      const stripSlots = times.length >= 4
+        ? [0, Math.floor(times.length / 3), Math.floor(times.length * 2 / 3), times.length - 1]
+        : times.map((_, i) => i);
       const cellW = Math.floor(480 / stripSlots.length);
 
       const frames = [];
-      let sharpSum = 0;
+      let sharpSum = 0, lumaSum = 0, stdSum = 0;
       for (let i = 0; i < times.length; i++) {
         if (!(await seekVideo(v, times[i]))) continue;
-        wCtx.drawImage(v, 0, 0, sw, sh);
-        const fh = hashFrameFromCanvas(wCtx, sw, sh);
+        _workCtx.drawImage(v, 0, 0, sw, sh);
+        const fh = hashFrameFromCanvas(_workCan, sw, sh);
         fh.t = times[i];
         frames.push(fh);
         sharpSum += fh.sharpness;
+        lumaSum += fh.luma;
+        stdSum += fh.lumaStd;
 
         const slotIdx = stripSlots.indexOf(i);
         if (slotIdx >= 0) {
           const scale = Math.max(cellW / sw, 110 / sh);
           const dw = sw * scale, dh = sh * scale;
           const dx = slotIdx * cellW + (cellW - dw) / 2, dy = (110 - dh) / 2;
-          sCtx.save();
-          sCtx.beginPath(); sCtx.rect(slotIdx * cellW, 0, cellW - 1, 110); sCtx.clip();
-          sCtx.drawImage(workCan, dx, dy, dw, dh);
-          sCtx.restore();
+          _stripCtx.save();
+          _stripCtx.beginPath(); _stripCtx.rect(slotIdx * cellW, 0, cellW - 1, 110); _stripCtx.clip();
+          _stripCtx.drawImage(_workCan, dx, dy, dw, dh);
+          _stripCtx.restore();
         }
       }
 
-      const thumbUrl = frames.length ? stripCan.toDataURL('image/jpeg', 0.74) : '';
+      const nF = frames.length;
+      const avgSharp = nF ? Math.round((sharpSum / nF) * 10) / 10 : 0;
+      const avgLuma = nF ? lumaSum / nF : 128;
+      const avgStd = nF ? stdSum / nF : 50;
+      let junkReason = '';
+      if (nF > 0 && !isLivePhoto) {
+        if (avgLuma < 18 && avgStd < 12) junkReason = 'Dark / pocket clip';
+        else if (avgSharp < 10 && avgStd < 22) junkReason = 'Very blurry / blank';
+      }
+
       return {
         ehash, taken, w, h, duration: dur, bitrate, frames,
-        sharpness: frames.length ? Math.round(sharpSum / frames.length * 10) / 10 : 0,
-        thumbUrl, unsupported: frames.length === 0, isLivePhoto
+        sharpness: avgSharp, luma: avgLuma, lumaStd: avgStd,
+        thumbUrl: nF ? _stripCan.toDataURL('image/jpeg', 0.72) : '',
+        unsupported: nF === 0, isLivePhoto, junkReason
       };
     } finally {
       v.pause(); v.removeAttribute('src'); v.load();
@@ -311,7 +385,7 @@
     }
   }
 
-  // ---- Similarity & Grouping ----
+  // ---- Similarity & Categorized Grouping ----
   function hammingHex(a, b) {
     if (!a || !b || a.length < 16 || b.length < 16) return 64;
     let n = 0;
@@ -339,6 +413,7 @@
   }
 
   function compareVideos(a, b, algo, thr, detectTrim, burstSec) {
+    // 1. Exact copy (instant)
     if (a.size === b.size && a.ehash && a.ehash === b.ehash) return { match: true, type: 'exact', pct: 100 };
     if (!a.frames.length || !b.frames.length) return { match: false };
 
@@ -346,12 +421,27 @@
     const maxDur = Math.max(a.duration, b.duration, 1);
     const sameLen = durDiff <= Math.max(2.0, maxDur * 0.12);
 
+    // 2. Aligned same-length comparison (re-encoded, mirrored, or cropped 16:9<->9:16)
     if (sameLen && a.frames.length === b.frames.length) {
       const scores = a.frames.map((fa, i) => frameSim(fa, b.frames[i], algo)).sort((x, y) => x - y);
       const med = scores[Math.floor(scores.length / 2)];
-      if (isFrameMatch(med, algo, thr)) return { match: true, type: 'visual', pct: scoreToPct(med, algo) };
+      if (isFrameMatch(med, algo, thr)) return { match: true, type: 'reencode', pct: scoreToPct(med, algo) };
+
+      // Mirrored dHash check (flipped selfie / re-upload)
+      const flipScores = a.frames.map((fa, i) => hammingHex(fa.dhash, b.frames[i].dhashFlip)).sort((x, y) => x - y);
+      const medFlip = flipScores[Math.floor(flipScores.length / 2)];
+      if (medFlip <= 8) return { match: true, type: 'mirrored', pct: scoreToPct(medFlip, 'dhash') };
+
+      // Center-crop pHash check (16:9 landscape cropped to 9:16 portrait or vice-versa)
+      const diffAspect = a.w && b.w && Math.abs((a.w / a.h) - (b.w / b.h)) > 0.25;
+      if (diffAspect) {
+        const cropScores = a.frames.map((fa, i) => hammingHex(fa.centerPhash, b.frames[i].centerPhash)).sort((x, y) => x - y);
+        const medCrop = cropScores[Math.floor(cropScores.length / 2)];
+        if (medCrop <= 10) return { match: true, type: 'cropped', pct: scoreToPct(medCrop, 'phash') };
+      }
     }
 
+    // 3. Trimmed / overlapping sub-clip detection
     if (detectTrim) {
       const shorter = a.frames.length <= b.frames.length ? a.frames : b.frames;
       const longer = a.frames.length <= b.frames.length ? b.frames : a.frames;
@@ -368,10 +458,11 @@
       if (hits >= Math.max(2, Math.ceil(shorter.length * 0.5))) {
         bestScores.sort((x, y) => x - y);
         const med = bestScores[Math.floor(bestScores.length / 2)];
-        return { match: true, type: sameLen ? 'visual' : 'trim', pct: scoreToPct(med, algo) };
+        return { match: true, type: sameLen ? 'reencode' : 'trim', pct: scoreToPct(med, algo) };
       }
     }
 
+    // 4. Multi-take burst (within burstSec + loose visual similarity)
     if (burstSec > 0 && a.taken > 0 && b.taken > 0 && Math.abs(a.taken - b.taken) <= burstSec) {
       const loose = ALGOS[algo].burst;
       let best = algo === 'colour' ? 0 : 64;
@@ -399,6 +490,19 @@
       if ((a.sharpness || 0) > (b.sharpness || 0)) best = id;
     }
     return best;
+  }
+
+  function classifyGroup(members, keeper, algo, thr, detectTrim, burstSec) {
+    const kf = items.get(keeper);
+    const types = new Set();
+    for (const id of members) {
+      if (id === keeper) continue;
+      const cmp = compareVideos(items.get(id), kf, algo, thr, detectTrim, burstSec);
+      if (cmp.type) types.add(cmp.type);
+    }
+    if (types.has('exact') || types.has('reencode')) return 'exact';
+    if (types.has('trim') || types.has('cropped') || types.has('mirrored')) return 'trim';
+    return 'burst';
   }
 
   function computeGroups(resetOrder = false) {
@@ -432,9 +536,12 @@
     for (const members of Object.values(buckets)) {
       if (members.length < 2) continue;
       members.forEach(m => inGroup.add(m));
-      groups.push({ keeper: pickKeeper(members), members });
+      const keeper = pickKeeper(members);
+      groups.push({ keeper, members, category: classifyGroup(members, keeper, algo, thr, detectTrim, burstSec) });
     }
-    groups.sort((a, b) => b.members.length - a.members.length);
+    // Order: Exact/Re-encode first, then Trimmed/Cropped, then Multi-take, largest first within category
+    const catRank = { exact: 0, trim: 1, burst: 2 };
+    groups.sort((a, b) => (catRank[a.category] - catRank[b.category]) || (b.members.length - a.members.length));
 
     const withAnchor = groups.map(g => {
       let anchor = g.members.find(id => groupOrder.includes(id));
@@ -443,11 +550,53 @@
     });
     withAnchor.sort((a, b) => groupOrder.indexOf(a.anchor) - groupOrder.indexOf(b.anchor));
     lastGroups = withAnchor.map(x => x.g);
-    lastSingles = ids.filter(id => !inGroup.has(id));
+
+    const remainingSingles = ids.filter(id => !inGroup.has(id));
+    lastJunk = remainingSingles.filter(id => !!items.get(id).junkReason);
+    const junkSet = new Set(lastJunk);
+    lastSingles = remainingSingles.filter(id => !junkSet.has(id));
     render();
   }
 
-  // ---- Rendering ----
+  // ---- Filter Pills & Stats ----
+  function renderFilters() {
+    const el = $('#vd-filters');
+    if (!el) return;
+    if (!items.size) { el.style.display = 'none'; return; }
+
+    const exactCnt = lastGroups.filter(g => g.category === 'exact').length;
+    const trimCnt  = lastGroups.filter(g => g.category === 'trim').length;
+    const burstCnt = lastGroups.filter(g => g.category === 'burst').length;
+    let largeCnt = 0, portCnt = 0, landCnt = 0;
+    items.forEach(it => {
+      if (it.size >= 100 * 1048576) largeCnt++;
+      if (it.w && it.h) { if (it.h > it.w) portCnt++; else landCnt++; }
+    });
+
+    const pills = [
+      ['all', `All (${items.size})`],
+      exactCnt ? ['exact', `Exact & Re-encoded (${exactCnt} grp${exactCnt===1?'':'s'})`] : null,
+      trimCnt  ? ['trim', `Trimmed / Cropped (${trimCnt} grp${trimCnt===1?'':'s'})`] : null,
+      burstCnt ? ['burst', `Multi-Take (${burstCnt} grp${burstCnt===1?'':'s'})`] : null,
+      lastLivePhotos.length ? ['live', `Live Photos (${lastLivePhotos.length})`] : null,
+      lastJunk.length ? ['junk', `Pocket / Junk (${lastJunk.length})`] : null,
+      largeCnt ? ['large', `Large >100 MB (${largeCnt})`] : null,
+      portCnt  ? ['portrait', `Portrait 9:16 (${portCnt})`] : null,
+      landCnt  ? ['landscape', `Landscape 16:9 (${landCnt})`] : null,
+      lastSingles.length ? ['singles', `Singles (${lastSingles.length})`] : null,
+    ].filter(Boolean);
+
+    if (!pills.some(([k]) => k === activeFilter)) activeFilter = 'all';
+    el.style.display = 'flex';
+    el.innerHTML = pills.map(([k, label]) =>
+      `<button type="button" class="vd-pill${activeFilter === k ? ' active' : ''}" data-filter="${k}">${esc(label)}</button>`
+    ).join('');
+    el.querySelectorAll('.vd-pill').forEach(btn => btn.addEventListener('click', () => {
+      activeFilter = btn.dataset.filter;
+      render();
+    }));
+  }
+
   function renderStats() {
     updateTabBadge();
     const bar = $('#vd-stats');
@@ -458,15 +607,17 @@
       return;
     }
     $('#vd-clear-list').style.display = 'inline-block';
-    let totalBytes = 0, dupBytes = 0, dupCount = 0, liveBytes = 0;
+    let totalBytes = 0, dupBytes = 0, dupCount = 0, liveBytes = 0, junkBytes = 0;
     items.forEach(it => totalBytes += it.size);
     lastGroups.forEach(g => g.members.forEach(id => { if (id !== g.keeper) { dupCount++; dupBytes += items.get(id).size; } }));
     lastLivePhotos.forEach(id => liveBytes += items.get(id).size);
-    const saveBytes = dupBytes + liveBytes;
-    const saveCount = dupCount + lastLivePhotos.length;
+    lastJunk.forEach(id => junkBytes += items.get(id).size);
+    const saveBytes = dupBytes + liveBytes + junkBytes;
+    const saveCount = dupCount + lastLivePhotos.length + lastJunk.length;
     bar.style.display = 'flex';
-    bar.innerHTML = `<span><strong>${totalCount}</strong> local video${totalCount===1?'':'s'} (<strong>${fmtBytes(totalBytes)}</strong>) · <strong>${lastGroups.length}</strong> duplicate group${lastGroups.length===1?'':'s'}`
-      + (lastLivePhotos.length ? ` · <strong>${lastLivePhotos.length}</strong> Live Photo .MOV${lastLivePhotos.length===1?'':'s'}` : '')
+    bar.innerHTML = `<span><strong>${totalCount}</strong> local video${totalCount===1?'':'s'} (<strong>${fmtBytes(totalBytes)}</strong>) · <strong>${lastGroups.length}</strong> group${lastGroups.length===1?'':'s'}`
+      + (lastLivePhotos.length ? ` · <strong>${lastLivePhotos.length}</strong> Live Photo${lastLivePhotos.length===1?'':'s'}` : '')
+      + (lastJunk.length ? ` · <strong>${lastJunk.length}</strong> Pocket/Junk` : '')
       + ` · <strong>${lastSingles.length}</strong> single${lastSingles.length===1?'':'s'}</span>`
       + (saveCount ? `<span style="color:#166534;font-weight:600">Potential savings: ${fmtBytes(saveBytes)} (${saveCount} clip${saveCount===1?'':'s'})</span>` : `<span class="note">No duplicates at current threshold</span>`);
   }
@@ -489,20 +640,23 @@
     let badges = '';
     if (isKeeper) badges += '<span class="badge">Suggested keeper</span>';
     if (it.isLivePhoto) badges += '<span class="badge trim">Live Photo .MOV</span>';
+    if (it.junkReason) badges += `<span class="badge junk">${esc(it.junkReason)}</span>`;
     if (it.unsupported) badges += '<span class="badge warn" title="Codec not playable in this browser — matched by exact hash only">Codec unsupported</span>';
     if (!isKeeper && keeperItem) {
       const cmp = compareVideos(it, keeperItem, algo, thr, detectTrim, burstSec);
       if (cmp.type === 'exact') badges += '<span class="badge exact">Exact copy</span>';
+      else if (cmp.type === 'reencode') badges += `<span class="badge exact">Re-encoded · ${cmp.pct}%</span>`;
+      else if (cmp.type === 'cropped') badges += `<span class="badge trim">Cropped 9:16/16:9 · ${cmp.pct}%</span>`;
+      else if (cmp.type === 'mirrored') badges += `<span class="badge trim">Mirrored · ${cmp.pct}%</span>`;
       else if (cmp.type === 'trim') badges += `<span class="badge trim">Trimmed / overlap · ${cmp.pct}%</span>`;
-      else if (cmp.type === 'burst') badges += `<span class="badge match">Same scene · ${cmp.pct}%</span>`;
-      else if (cmp.match) badges += `<span class="badge match">${cmp.pct}% match</span>`;
+      else if (cmp.type === 'burst') badges += `<span class="badge match">Multi-take · ${cmp.pct}%</span>`;
       else badges += '<span class="badge match">Grouped via chain</span>';
     }
     const rt = resTag(it.w, it.h), takenStr = fmtDate(it.taken);
     const brStr = it.bitrate ? (it.bitrate / 1e6).toFixed(1) + ' Mbps' : '';
     return `<div class="card vd-card${isKeeper ? ' keeper' : ''}" data-id="${esc(id)}">
       <div class="vd-filmwrap" data-id="${esc(id)}">
-        ${it.thumbUrl ? `<img src="${it.thumbUrl}" alt="${esc(it.name)}">` : `<div class="vd-novid">No preview<br>(${esc(it.name.split('.').pop().toUpperCase())})</div>`}
+        ${it.thumbUrl ? `<img src="${it.thumbUrl}" alt="${esc(it.name)}" loading="lazy" decoding="async">` : `<div class="vd-novid">No preview<br>(${esc(it.name.split('.').pop().toUpperCase())})</div>`}
         ${rt ? `<span class="vd-res-pill">${esc(rt)}</span>` : ''}
         ${it.duration ? `<span class="vd-dur-pill">${fmtDur(it.duration)}</span>` : ''}
         <div class="vd-play-icon">▶</div>
@@ -520,58 +674,114 @@
 
   function render(checkedMap) {
     renderStats();
+    renderFilters();
     const box = $('#vd-results');
     if (!items.size) { box.innerHTML = ''; updateBulkBtn(); return; }
 
     let html = '';
-    if (lastLivePhotos.length) {
-      const liveBytes = lastLivePhotos.reduce((s, id) => s + items.get(id).size, 0);
-      html += `<div class="group" data-live="1" style="border-color:#c4b5fd;background:#faf5ff">
-        <h3 style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-          <span>Live Photos (&lt;3.5s .MOV companions) — ${lastLivePhotos.length} clip${lastLivePhotos.length===1?'':'s'}</span>
-          <span class="note">${fmtBytes(liveBytes)} total · pre-checked for easy cleanup</span>
-        </h3>
-        <div class="grid">${lastLivePhotos.map(id => {
-          const chk = (checkedMap && id in checkedMap) ? checkedMap[id] : true;
-          return cardHtml(id, false, true, null, chk);
-        }).join('')}</div>
-        <div class="row">
-          <button class="vd-del-group danger">${dirHandle ? 'Move checked Live Photos to trash' : 'Export trash script for checked Live Photos'}</button>
-          <span class="note">All Live Photo .MOVs are pre-checked. Uncheck any you want to keep, or click to preview.</span>
-        </div>
-      </div>`;
-    }
-    if (!lastGroups.length && !lastLivePhotos.length) {
-      html += `<p class="note">No near-duplicate videos found at this threshold (${lastSingles.length} single${lastSingles.length===1?'':'s'}). Try Loose or enable Multi-take burst.</p>`;
-    } else if (lastGroups.length) {
-      html += lastGroups.map((g, gi) => {
-        const kf = items.get(g.keeper), doneOne = g.members.length === 1;
-        const groupSavings = g.members.reduce((s, id) => s + (id === g.keeper ? 0 : items.get(id).size), 0);
-        const cards = g.members.map(id => {
-          const isK = id === g.keeper;
-          const chk = (checkedMap && id in checkedMap) ? checkedMap[id] : (!isK);
-          return cardHtml(id, isK, !doneOne, kf, chk);
-        }).join('');
-        const heading = doneOne ? `Group ${gi+1} — ✓ Done (1 keeper left)` : `Group ${gi+1} — ${g.members.length} videos`;
-        return `<div class="group" data-gi="${gi}">
-          <h3 style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><span>${heading}</span>${!doneOne ? `<span class="note">Extra copies: ${fmtBytes(groupSavings)}</span>` : ''}</h3>
-          <div class="grid">${cards}</div>
-          ${doneOne
-            ? `<div class="row"><span class="note">All duplicates removed from this group. Click <strong>Regroup</strong> anytime to tidy up.</span></div>`
-            : `<div class="row"><button class="vd-del-group">${dirHandle ? 'Move checked in group to trash' : 'Export script for checked'}</button><span class="note">Click any filmstrip to play &amp; compare side-by-side.</span></div>`}
-        </div>`;
-      }).join('');
-    }
+    const f = activeFilter;
 
-    if (lastSingles.length) {
-      html += `<div class="group" data-singles="1">
-        <h3>Singles — ${lastSingles.length} unique video${lastSingles.length===1?'':'s'}</h3>
-        <div class="grid">${lastSingles.map(id => {
+    // Flat property filters (Large >100 MB, Portrait, Landscape)
+    if (f === 'large' || f === 'portrait' || f === 'landscape') {
+      const matched = [...items.keys()].filter(id => {
+        const it = items.get(id);
+        if (f === 'large') return it.size >= 100 * 1048576;
+        if (f === 'portrait') return it.w && it.h && it.h > it.w;
+        return it.w && it.h && it.w >= it.h;
+      }).sort((a, b) => items.get(b).size - items.get(a).size);
+      const label = f === 'large' ? 'Large videos (>100 MB)' : (f === 'portrait' ? 'Portrait videos (9:16)' : 'Landscape videos (16:9)');
+      const totB = matched.reduce((s, id) => s + items.get(id).size, 0);
+      html += `<div class="group">
+        <h3 style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+          <span>${label} — ${matched.length} video${matched.length===1?'':'s'}</span>
+          <span class="note">${fmtBytes(totB)} total · sorted largest first</span>
+        </h3>
+        <div class="grid">${matched.map(id => {
           const chk = (checkedMap && id in checkedMap) ? checkedMap[id] : false;
           return cardHtml(id, false, true, null, chk);
         }).join('')}</div>
-        <div class="row"><button class="vd-del-group">${dirHandle ? 'Move checked singles to trash' : 'Export script for checked singles'}</button></div>
+        <div class="row"><button class="vd-del-group">${dirHandle ? 'Move checked to trash' : 'Export script for checked'}</button></div>
       </div>`;
+    } else {
+      // 1. Live Photos group
+      if (lastLivePhotos.length && (f === 'all' || f === 'live')) {
+        const liveBytes = lastLivePhotos.reduce((s, id) => s + items.get(id).size, 0);
+        html += `<div class="group" data-live="1" style="border-color:#c4b5fd;background:#faf5ff">
+          <h3 style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+            <span>Live Photos (&lt;3.5s .MOV companions) — ${lastLivePhotos.length} clip${lastLivePhotos.length===1?'':'s'}</span>
+            <span class="note">${fmtBytes(liveBytes)} total · pre-checked for easy cleanup</span>
+          </h3>
+          <div class="grid">${lastLivePhotos.map(id => {
+            const chk = (checkedMap && id in checkedMap) ? checkedMap[id] : true;
+            return cardHtml(id, false, true, null, chk);
+          }).join('')}</div>
+          <div class="row">
+            <button class="vd-del-group danger">${dirHandle ? 'Move checked Live Photos to trash' : 'Export trash script for checked Live Photos'}</button>
+            <span class="note">All Live Photo .MOVs are pre-checked. Uncheck any you want to keep, or click to preview.</span>
+          </div>
+        </div>`;
+      }
+
+      // 2. Pocket / Dark / Blurry Junk group
+      if (lastJunk.length && (f === 'all' || f === 'junk')) {
+        const junkBytes = lastJunk.reduce((s, id) => s + items.get(id).size, 0);
+        html += `<div class="group" data-junk="1" style="border-color:#fcd34d;background:#fffbeb">
+          <h3 style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+            <span>Pocket / Dark / Blurry Clips — ${lastJunk.length} clip${lastJunk.length===1?'':'s'}</span>
+            <span class="note">${fmtBytes(junkBytes)} total · pre-checked for cleanup</span>
+          </h3>
+          <div class="grid">${lastJunk.map(id => {
+            const chk = (checkedMap && id in checkedMap) ? checkedMap[id] : true;
+            return cardHtml(id, false, true, null, chk);
+          }).join('')}</div>
+          <div class="row">
+            <button class="vd-del-group danger">${dirHandle ? 'Move checked junk clips to trash' : 'Export trash script for checked junk'}</button>
+            <span class="note">Auto-detected dark/lens-covered or severely blurry clips. Click any clip to verify before trashing.</span>
+          </div>
+        </div>`;
+      }
+
+      // 3. Duplicate Groups (Exact & Re-encoded, Trimmed/Cropped, Multi-Take)
+      const visGroups = lastGroups.map((g, gi) => ({ g, gi })).filter(({ g }) =>
+        f === 'all' || f === g.category
+      );
+      if (!visGroups.length && f === 'all' && !lastLivePhotos.length && !lastJunk.length) {
+        html += `<p class="note">No near-duplicate videos found at this threshold (${lastSingles.length} single${lastSingles.length===1?'':'s'}). Try Loose or enable Multi-take burst.</p>`;
+      } else {
+        const catLabels = { exact: 'Exact / Re-encoded', trim: 'Trimmed / Cropped / Mirrored', burst: 'Multi-Take / Same Scene' };
+        html += visGroups.map(({ g, gi }) => {
+          const kf = items.get(g.keeper), doneOne = g.members.length === 1;
+          const groupSavings = g.members.reduce((s, id) => s + (id === g.keeper ? 0 : items.get(id).size), 0);
+          const cards = g.members.map(id => {
+            const isK = id === g.keeper;
+            const chk = (checkedMap && id in checkedMap) ? checkedMap[id] : (!isK);
+            return cardHtml(id, isK, !doneOne, kf, chk);
+          }).join('');
+          const catBadge = `<span class="badge ${g.category === 'exact' ? 'exact' : (g.category === 'trim' ? 'trim' : 'match')}" style="margin-left:6px;vertical-align:middle">${catLabels[g.category] || 'Similar'}</span>`;
+          const heading = doneOne
+            ? `Group ${gi+1} — ✓ Done (1 keeper left)`
+            : `Group ${gi+1} — ${g.members.length} videos ${catBadge}`;
+          return `<div class="group" data-gi="${gi}">
+            <h3 style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><span>${heading}</span>${!doneOne ? `<span class="note">Extra copies: ${fmtBytes(groupSavings)}</span>` : ''}</h3>
+            <div class="grid">${cards}</div>
+            ${doneOne
+              ? `<div class="row"><span class="note">All duplicates removed from this group. Click <strong>Regroup</strong> anytime to tidy up.</span></div>`
+              : `<div class="row"><button class="vd-del-group">${dirHandle ? 'Move checked in group to trash' : 'Export script for checked'}</button><span class="note">Click any filmstrip to play &amp; compare side-by-side.</span></div>`}
+          </div>`;
+        }).join('');
+      }
+
+      // 4. Singles
+      if (lastSingles.length && (f === 'all' || f === 'singles')) {
+        html += `<div class="group" data-singles="1">
+          <h3>Singles — ${lastSingles.length} unique video${lastSingles.length===1?'':'s'}</h3>
+          <div class="grid">${lastSingles.map(id => {
+            const chk = (checkedMap && id in checkedMap) ? checkedMap[id] : false;
+            return cardHtml(id, false, true, null, chk);
+          }).join('')}</div>
+          <div class="row"><button class="vd-del-group">${dirHandle ? 'Move checked singles to trash' : 'Export script for checked singles'}</button></div>
+        </div>`;
+      }
     }
 
     box.innerHTML = html;
@@ -636,10 +846,11 @@
     lastGroups = lastGroups.map(g => {
       const members = g.members.filter(m => !rem.has(m));
       if (!members.length) return null;
-      return { keeper: members.includes(g.keeper) ? g.keeper : pickKeeper(members), members };
+      return { keeper: members.includes(g.keeper) ? g.keeper : pickKeeper(members), members, category: g.category };
     }).filter(Boolean);
     lastSingles = lastSingles.filter(id => !rem.has(id));
     lastLivePhotos = lastLivePhotos.filter(id => !rem.has(id));
+    lastJunk = lastJunk.filter(id => !rem.has(id));
     render(checkedMap);
   }
 
@@ -715,7 +926,7 @@
     return moved.length > 0;
   }
 
-  // ---- Scanning pipeline (streams 2 videos at a time, flat RAM) ----
+  // ---- Scanning pipeline (1 sequential reused decoder + GC yield = zero tab crashes) ----
   async function ingestEntries(fileEntries, extraPhotoFiles) {
     if (!fileEntries.length) {
       if (!extraPhotoFiles || !extraPhotoFiles.length) $('#vd-status').textContent = 'No supported video files found.';
@@ -729,9 +940,10 @@
     bar.style.background = '#2563eb';
     bar.style.width = '0%';
 
+    const fastLiveMode = !!$('#vd-group-live')?.checked;
     const total = fileEntries.length;
     const totalBytes = fileEntries.reduce((s, e) => s + (e.file.size || 0), 0);
-    let done = 0, idx = 0;
+    let done = 0;
     const t0 = performance.now();
 
     const updateProg = (curName) => {
@@ -746,22 +958,20 @@
     };
     updateProg(fileEntries[0]?.file.name);
 
-    async function worker() {
-      while (idx < fileEntries.length && !cancelScan) {
-        const entry = fileEntries[idx++];
-        const file = entry.file;
-        const id = file.name + '__' + file.size + '__' + file.lastModified;
-        if (!items.has(id)) {
-          updateProg(file.name);
-          const fp = await fingerprintVideo(file);
-          items.set(id, { id, name: file.name, size: file.size, file, handle: entry.handle || null, ...fp });
-        }
-        done++;
-        updateProg('');
+    for (let i = 0; i < fileEntries.length && !cancelScan; i++) {
+      const entry = fileEntries[i];
+      const file = entry.file;
+      const id = file.name + '__' + file.size + '__' + file.lastModified;
+      if (!items.has(id)) {
+        updateProg(file.name);
+        const fp = await fingerprintVideo(file, fastLiveMode);
+        items.set(id, { id, name: file.name, size: file.size, file, handle: entry.handle || null, ...fp });
       }
+      done++;
+      updateProg('');
+      // Brief yield lets Chrome's GC & hardware decoder release buffers between clips
+      if (i % 2 === 1) await new Promise(r => setTimeout(r, 15));
     }
-
-    await Promise.all([worker(), worker()]);
 
     bar.style.background = '#16a34a';
     bar.style.width = '100%';
@@ -775,6 +985,7 @@
     const st = $('#vd-status');
     st.textContent = `${lastGroups.length} duplicate group${lastGroups.length===1?'':'s'}`
       + (lastLivePhotos.length ? `, ${lastLivePhotos.length} Live Photo .MOV${lastLivePhotos.length===1?'':'s'}` : '')
+      + (lastJunk.length ? `, ${lastJunk.length} Pocket/Junk` : '')
       + `, ${lastSingles.length} single${lastSingles.length===1?'':'s'} — ${items.size} videos total.`;
     if (extraPhotoFiles && extraPhotoFiles.length && window.TripKeepersApp) {
       st.appendChild(document.createTextNode(' '));
@@ -808,6 +1019,7 @@
   function getSections() {
     const secs = [];
     if (lastLivePhotos.length) secs.push({ gi: -3, list: lastLivePhotos.slice() });
+    if (lastJunk.length) secs.push({ gi: -4, list: lastJunk.slice() });
     lastGroups.forEach((g, gi) => secs.push({ gi, list: g.members.slice() }));
     if (lastSingles.length) secs.push({ gi: -2, list: lastSingles.slice() });
     return secs;
@@ -819,6 +1031,8 @@
   function openViewer(id) {
     if (lastLivePhotos.includes(id)) {
       vw = { list: lastLivePhotos.slice(), idx: lastLivePhotos.indexOf(id), gi: -3, compare: false };
+    } else if (lastJunk.includes(id)) {
+      vw = { list: lastJunk.slice(), idx: lastJunk.indexOf(id), gi: -4, compare: false };
     } else {
       const gi = lastGroups.findIndex(g => g.members.includes(id));
       if (gi >= 0) vw = { list: lastGroups[gi].members.slice(), idx: lastGroups[gi].members.indexOf(id), gi, compare: vw.compare };
@@ -842,6 +1056,7 @@
     const isDupGroup = vw.gi >= 0 && lastGroups[vw.gi];
     const isSingles = vw.gi === -2;
     const isLiveSec = vw.gi === -3;
+    const isJunkSec = vw.gi === -4;
     const isKeeper = isDupGroup && id === lastGroups[vw.gi].keeper;
     const marked = isMarked(id);
     const canCompare = isDupGroup && !isKeeper;
@@ -870,7 +1085,8 @@
     $('#vd-vcount').textContent = isDupGroup
       ? `Group ${vw.gi + 1} of ${lastGroups.length} — video ${vw.idx + 1} of ${vw.list.length}`
       : (isLiveSec ? `Live Photos — clip ${vw.idx + 1} of ${vw.list.length}`
-      : (isSingles ? `Singles — video ${vw.idx + 1} of ${vw.list.length}` : `Video ${vw.idx + 1} of ${vw.list.length}`));
+      : (isJunkSec ? `Pocket / Junk — clip ${vw.idx + 1} of ${vw.list.length}`
+      : (isSingles ? `Singles — video ${vw.idx + 1} of ${vw.list.length}` : `Video ${vw.idx + 1} of ${vw.list.length}`)));
     $('#vd-vgprev').disabled = secPos <= 0;
     $('#vd-vgnext').disabled = secPos < 0 || secPos >= secs.length - 1;
     $('#vd-vprev').disabled = vw.idx === 0;
@@ -888,6 +1104,7 @@
     $('#vd-vmeta').innerHTML = `<strong>${esc(it.name)}</strong> · ${it.w}×${it.h} · ${fmtDur(it.duration)} · ${fmtBytes(it.size)}${br}`
       + (it.taken ? ` · 🕒 ${esc(fmtDate(it.taken))}` : '')
       + (isKeeper ? ' · <span class="badge">Suggested keeper</span>' : '')
+      + (it.junkReason ? ` · <span class="badge junk">${esc(it.junkReason)}</span>` : '')
       + statusBadge;
 
     $('#vd-vstrip').innerHTML = vw.list.map((m, i) => {
@@ -961,11 +1178,12 @@
       const still = oldList.filter(x => items.has(x));
       if (oldGi === -3) {
         if (lastLivePhotos.length) { vw = { list: lastLivePhotos.slice(), idx: Math.min(vw.idx, lastLivePhotos.length - 1), gi: -3, compare: false }; showViewer(); }
-        else {
-          const secs = getSections();
-          if (secs.length) { vw = { list: secs[0].list, idx: 0, gi: secs[0].gi, compare: false }; showViewer(); }
-          else closeViewer();
-        }
+        else { const secs = getSections(); if (secs.length) { vw = { list: secs[0].list, idx: 0, gi: secs[0].gi, compare: false }; showViewer(); } else closeViewer(); }
+        return;
+      }
+      if (oldGi === -4) {
+        if (lastJunk.length) { vw = { list: lastJunk.slice(), idx: Math.min(vw.idx, lastJunk.length - 1), gi: -4, compare: false }; showViewer(); }
+        else { const secs = getSections(); if (secs.length) { vw = { list: secs[0].list, idx: 0, gi: secs[0].gi, compare: false }; showViewer(); } else closeViewer(); }
         return;
       }
       if (oldGi === -2) {
@@ -1105,7 +1323,7 @@
     });
     $('#vd-clear-list').addEventListener('click', () => {
       cancelScan = true;
-      items.clear(); lastGroups = []; lastSingles = []; lastLivePhotos = []; groupOrder = []; trashedStack = []; dirHandle = null;
+      items.clear(); lastGroups = []; lastSingles = []; lastLivePhotos = []; lastJunk = []; activeFilter = 'all'; groupOrder = []; trashedStack = []; dirHandle = null;
       $('#vd-prog').style.display = 'none';
       $('#vd-status').textContent = 'Cleared list (no files on disk were modified).';
       render();

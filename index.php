@@ -553,6 +553,7 @@ function get_storage_info() {
         'trash_bytes'   => $tr_bytes,
         'trash_count'   => $tr_count,
         'cache_bytes'   => $th_bytes + $di_bytes + $ex_bytes,
+        'exports_bytes' => $ex_bytes,
         'dedup_bytes'   => $dedup_total,
         'app_limit'     => $effective_limit,
         'server'        => $srv,
@@ -560,6 +561,9 @@ function get_storage_info() {
 }
 
 $action = $_GET['action'] ?? '';
+if ($action === 'csrf') {
+    json_out(['csrf' => $_SESSION['csrf'] ?? '']);
+}
 // Run expiry check only on initial page load or group refresh, not on every upload/process chunk.
 if ($action === '' || $action === 'groups') {
     purge_expired();
@@ -908,6 +912,10 @@ if ($action === 'clear' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
         $state['files'] = [];
         return $ids;
     });
+    // Also remove cached export ZIPs so clearing uploads immediately frees export space.
+    foreach (glob(__DIR__ . '/exports/*.zip') ?: [] as $z) {
+        if (is_file($z)) @unlink($z);
+    }
     json_out(['cleared' => true, 'deleted' => $moved]);
 }
 
@@ -1073,6 +1081,11 @@ header('Content-Type: text/html; charset=utf-8');
   .vd-filmwrap:hover .vd-play-icon{opacity:1}
   .badge.trim{background:#ede9fe;color:#5b21b6}
   .badge.warn{background:#ffedd5;color:#9a3412}
+  .badge.junk{background:#fef3c7;color:#92400e}
+  .vd-filters{display:none;gap:7px;flex-wrap:wrap;align-items:center;margin:10px 0 14px}
+  .vd-pill{padding:5px 12px;border:1px solid #d1d5db;border-radius:999px;background:#fff;color:#374151;font-size:12.5px;font-weight:500;cursor:pointer}
+  .vd-pill:hover{background:#f3f4f6}
+  .vd-pill.active{background:#111827;color:#fff;border-color:#111827}
   #vd-viewer{border:none;border-radius:12px;padding:0;max-width:min(96vw,1160px);width:100%;background:#111;color:#eee}
   #vd-viewer::backdrop{background:rgba(0,0,0,.82)}
   #vd-viewer .vbody{padding:14px}
@@ -1270,6 +1283,7 @@ header('Content-Type: text/html; charset=utf-8');
   <div class="prog-track"><div id="vd-bar"></div></div>
   <div id="vd-progtext" class="note" style="margin-top:7px"></div>
 </div>
+<div id="vd-filters" class="vd-filters"></div>
 <div id="vd-results"></div>
 </div><!-- /#tab-videos -->
 
@@ -1383,7 +1397,29 @@ header('Content-Type: text/html; charset=utf-8');
 
 <script>
 const $ = s => document.querySelector(s);
-const CSRF = document.querySelector('meta[name="csrf-token"]')?.content || '';
+let CSRF = document.querySelector('meta[name="csrf-token"]')?.content || '';
+async function refreshCsrf(){
+  try {
+    const r = await fetch('?action=csrf');
+    if(!r.ok) return false;
+    const j = await r.json();
+    if(j && j.csrf){ CSRF = j.csrf; return true; }
+  } catch(e){}
+  return false;
+}
+async function postJson(url, payload){
+  const send = () => fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-CSRF-Token': CSRF},
+    body: payload !== undefined ? JSON.stringify(payload) : undefined
+  });
+  let r = await send();
+  if(r.status === 403 && await refreshCsrf()) r = await send();
+  let j = {};
+  try { j = await r.json(); } catch(e){}
+  if(!r.ok) throw new Error(j.error || ('Request failed (HTTP ' + r.status + ')'));
+  return j;
+}
 
 // Queue & state
 let queue = [], uploading = false;
@@ -1449,6 +1485,7 @@ function renderStorage(st){
     + '<span><i class="dot" style="background:#94a3b8"></i>Trash: ' + fmt(st.trash_bytes) + ' (' + st.trash_count + ' file' + (st.trash_count===1?'':'s') + ')'
     + (st.trash_count > 0 ? ' · <button type="button" class="link-btn" id="view-trash">View / Restore</button> · <button type="button" class="link-btn" id="empty-trash">Empty trash now</button>' : '')
     + '</span>'
+    + (st.exports_bytes > 0 ? '<span><i class="dot" style="background:#f59e0b"></i>Export cache: ' + fmt(st.exports_bytes) + ' (auto-clears in 1h)</span>' : '')
     + '</div>'
     + alertHtml;
   const vbtn = $('#view-trash');
@@ -1458,10 +1495,15 @@ function renderStorage(st){
     btn.addEventListener('click', async () => {
       btn.disabled = true;
       btn.textContent = 'Emptying…';
-      const r = await fetch('?action=empty_trash', {method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF}});
-      const j = await r.json();
-      renderStorage(j.storage);
-      $('#status').textContent = 'Permanently emptied ' + j.purged + ' file' + (j.purged===1?'':'s') + ' from trash.';
+      try {
+        const j = await postJson('?action=empty_trash');
+        renderStorage(j.storage);
+        $('#status').textContent = 'Permanently emptied ' + j.purged + ' file' + (j.purged===1?'':'s') + ' from trash.';
+      } catch(err){
+        btn.disabled = false;
+        btn.textContent = 'Empty trash now';
+        $('#status').textContent = 'Could not empty trash: ' + err.message;
+      }
     });
   }
 }
@@ -1677,6 +1719,10 @@ async function handleFiles(list){
           } catch(err){
             loadedArr[ci] = 0;
             const msg = String(err && err.message || '');
+            // Auto-refresh stale CSRF token once on 403 before giving up.
+            if(/HTTP 403/.test(msg) && attempt === 0 && await refreshCsrf()){
+              continue;
+            }
             // Retry transient network/timeout/429/5xx errors only (never 400/403/413).
             const transient = !/HTTP 4\d\d/.test(msg) || /HTTP 429/.test(msg);
             if(transient && attempt < 2){
@@ -1760,10 +1806,14 @@ function updateBulkDeleteBtn(){
 async function restoreFiles(ids){
   if(!ids || !ids.length) return;
   $('#status').textContent = 'Restoring ' + ids.length + ' image' + (ids.length===1?'':'s') + '…';
-  await fetch('?action=restore', {method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF}, body: JSON.stringify({files: ids})});
-  await processAll();
-  await refreshGroups();
-  $('#status').textContent = 'Restored ' + ids.length + ' image' + (ids.length===1?'':'s') + ' from trash.';
+  try {
+    await postJson('?action=restore', {files: ids});
+    await processAll();
+    await refreshGroups();
+    $('#status').textContent = 'Restored ' + ids.length + ' image' + (ids.length===1?'':'s') + ' from trash.';
+  } catch(err){
+    $('#status').textContent = 'Restore failed: ' + err.message;
+  }
 }
 function showUndoStatus(msg, ids){
   lastDeletedIds = ids || [];
@@ -1802,11 +1852,14 @@ async function openTrashModal(){
     await restoreFiles(j.items.map(x => x.id));
   };
   $('#trash-empty-all').onclick = async () => {
-    const r2 = await fetch('?action=empty_trash', {method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF}});
-    const j2 = await r2.json();
-    renderStorage(j2.storage);
-    tdlg.close();
-    $('#status').textContent = 'Permanently emptied ' + j2.purged + ' file' + (j2.purged===1?'':'s') + ' from trash.';
+    try {
+      const j2 = await postJson('?action=empty_trash');
+      renderStorage(j2.storage);
+      tdlg.close();
+      $('#status').textContent = 'Permanently emptied ' + j2.purged + ' file' + (j2.purged===1?'':'s') + ' from trash.';
+    } catch(err){
+      $('#status').textContent = 'Could not empty trash: ' + err.message;
+    }
   };
   const totalBytes = j.items.reduce((s, x) => s + (x.size || 0), 0);
   subEl.textContent = j.items.length + ' file' + (j.items.length===1?'':'s') + ' · ' + fmt(totalBytes);
@@ -1845,9 +1898,15 @@ async function deleteFiles(ids){
   }).filter(Boolean);
   cards.forEach(c => c.classList.add('deleting'));
   await new Promise(r => setTimeout(r, 300));
-  const r = await fetch('?action=delete', {method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF}, body: JSON.stringify({files: ids})});
-  const j = await r.json();
-  const removed = new Set(j.deleted || ids);
+  let j;
+  try {
+    j = await postJson('?action=delete', {files: ids});
+  } catch(err){
+    cards.forEach(c => c.classList.remove('deleting'));
+    $('#status').textContent = 'Delete failed: ' + err.message + ' — please reload if this persists.';
+    return false;
+  }
+  const removed = new Set(Array.isArray(j.deleted) ? j.deleted : []);
   if(lastData && lastData.files){
     removed.forEach(id => { delete lastData.files[id]; delete checkedMap[id]; });
     // Freeze group structure: strip deleted IDs in place instead of re-clustering!
@@ -1925,7 +1984,7 @@ function cardHtml(f, id, isKeeper, isSharpest, withCheckbox, keeperFile, algo, i
   const takenStr = fmtTaken(f.taken);
   const checkedAttr = isChecked ? ' checked' : '';
   return '<div class="card' + (isKeeper ? ' keeper' : '') + '">'
-    + '<img class="pv" data-id="' + esc(id) + '" src="thumbs/' + esc(id) + '.jpg" alt="' + esc(f.orig) + '">'
+    + '<img class="pv" data-id="' + esc(id) + '" src="thumbs/' + esc(id) + '.jpg" alt="' + esc(f.orig) + '" loading="lazy" decoding="async">'
     + (withCheckbox ? '<label class="pickline"><input type="checkbox" class="pick" data-id="' + esc(id) + '"' + checkedAttr + '> Delete</label>' : '')
     + '<div class="meta">' + esc(f.orig) + '<br>' + f.w + '×' + f.h + ' · ' + fmt(f.size)
     + (takenStr ? '<br><span style="color:#777">🕒 ' + esc(takenStr) + '</span>' : '')
@@ -2365,12 +2424,16 @@ $('#clear').addEventListener('click', async () => {
   box.style.transition = 'opacity .3s ease';
   box.style.opacity = '0';
   await new Promise(r => setTimeout(r, 300));
-  const r = await fetch('?action=clear', {method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF}});
-  const j = await r.json();
-  resetGroupOrder();
-  await refreshGroups();
-  box.style.opacity = '';
-  showUndoStatus('Cleared — everything moved to trash, recoverable for 7 days.', j.deleted || []);
+  try {
+    const j = await postJson('?action=clear');
+    resetGroupOrder();
+    await refreshGroups();
+    box.style.opacity = '';
+    showUndoStatus('Cleared — everything moved to trash, recoverable for 7 days.', j.deleted || []);
+  } catch(err){
+    box.style.opacity = '';
+    $('#status').textContent = 'Clear failed: ' + err.message;
+  }
 });
 rebuildThresholds();
 processAll().then(refreshGroups);
